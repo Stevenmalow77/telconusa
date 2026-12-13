@@ -384,6 +384,9 @@ export default function FinanceAccountingSuitePage() {
         const json = await res.json();
         pushToast(`Periode fiskal ${json.period_code} diubah menjadi ${json.status}.`, "info");
         await loadSummary(token, true);
+      } else {
+        const err = await res.json().catch(() => null);
+        pushToast(err?.detail || "Gagal mengubah status periode fiskal.", "error");
       }
     } finally {
       setBusyKey(null);

@@ -328,6 +328,23 @@ async def send_invoice(
         )
 
     inv.status = "ISSUED"
+    inv_lines: list[tuple[str, int, int]] = [("1200", int(inv.total), 0), ("2500", 0, int(inv.subtotal))]
+    if int(inv.tax_amount) > 0:
+        inv_lines.append(("2200", 0, int(inv.tax_amount)))
+    try:
+        post_journal(
+            db,
+            entry_date=date.today(),
+            source_type="INVOICE",
+            source_id=inv.invoice_no,
+            rule_code="AR-INV",
+            description=f"Tagihan pelanggan {inv.order_no or inv.invoice_no} ({inv.customer_name})",
+            lines=inv_lines,
+            business_line=inv.business_line,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     correlation_id = inv.order_no or inv.invoice_no
     payload = {
         "invoice_no": inv.invoice_no,
@@ -341,7 +358,7 @@ async def send_invoice(
     db.add(OutboxEvent(event_type="invoice.issued", correlation_id=correlation_id, payload_json=json.dumps(payload)))
     db.commit()
     await publish_event("invoice.issued", "finance", correlation_id, payload)
-    return {"invoice_no": inv.invoice_no, "status": inv.status}
+    return {"invoice_no": inv.invoice_no, "status": inv.status, "journal_posted": "AR-INV"}
 
 
 @app.post("/api/v1/invoices/{invoice_no}/confirm-payment")
@@ -378,16 +395,19 @@ async def confirm_payment(
     inv.paid_amount = paid_before + int(body.amount)
     inv.status = "PAID" if inv.paid_amount >= int(inv.total) else "PARTIALLY_PAID"
 
-    post_journal(
-        db,
-        entry_date=date.today(),
-        source_type="PAYMENT",
-        source_id=payment.payment_no,
-        rule_code="AR-PAY",
-        description=f"Pembayaran {body.bank_reference} untuk {inv.invoice_no} ({inv.customer_name})",
-        lines=[("1100", int(body.amount), 0), ("1200", 0, int(body.amount))],
-        business_line=inv.business_line,
-    )
+    try:
+        post_journal(
+            db,
+            entry_date=date.today(),
+            source_type="PAYMENT",
+            source_id=payment.payment_no,
+            rule_code="AR-PAY",
+            description=f"Pembayaran {body.bank_reference} untuk {inv.invoice_no} ({inv.customer_name})",
+            lines=[("1100", int(body.amount), 0), ("1200", 0, int(body.amount))],
+            business_line=inv.business_line,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     correlation_id = inv.order_no or inv.invoice_no
     paid_payload = {
@@ -398,11 +418,37 @@ async def confirm_payment(
         "paid_at": now_wib_iso(),
         "verified_by": user.get("sub") or user.get("employee_id") or "finance",
     }
+    comm_payload: dict | None = None
     if inv.status == "PAID":
         db.add(OutboxEvent(event_type="invoice.paid", correlation_id=correlation_id, payload_json=json.dumps(paid_payload)))
+        if inv.referral_code and int(inv.monthly_price) > 0:
+            commission = round(int(inv.monthly_price) * settings.REFERRAL_INCENTIVE_RATE)
+            if commission > 0:
+                try:
+                    post_journal(
+                        db,
+                        entry_date=date.today(),
+                        source_type="COMMISSION",
+                        source_id=inv.invoice_no,
+                        rule_code="COM-FIN",
+                        description=f"Insentif referral 10% ({inv.referral_code}) untuk {inv.order_no or inv.invoice_no}",
+                        lines=[("6120", commission, 0), ("2600", 0, commission)],
+                        business_line=inv.business_line,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
+                comm_payload = {
+                    "order_no": inv.order_no,
+                    "referral_code": inv.referral_code,
+                    "monthly_price": int(inv.monthly_price),
+                    "commission_amount": commission,
+                }
+                db.add(OutboxEvent(event_type="commission.finalized", correlation_id=correlation_id, payload_json=json.dumps(comm_payload)))
     db.commit()
     if inv.status == "PAID":
         await publish_event("invoice.paid", "finance", correlation_id, paid_payload)
+        if comm_payload:
+            await publish_event("commission.finalized", "finance", correlation_id, comm_payload)
     return {"invoice_no": inv.invoice_no, "status": inv.status, "journal_posted": "AR-PAY"}
 
 
@@ -456,7 +502,7 @@ def get_customer_invoices_internal(
 @app.post("/api/v1/periods/{period_code}/toggle")
 def toggle_period(
     period_code: str,
-    user: dict = Depends(require_roles("FINANCE_MANAGER", "DIRECTOR")),
+    user: dict = Depends(require_roles("ACCOUNTANT", "FINANCE_MANAGER", "DIRECTOR")),
     db: Session = Depends(get_db),
 ):
     fp = db.query(FiscalPeriod).filter_by(period_code=period_code).first()
@@ -482,15 +528,18 @@ async def pay_vendor_bill(
         raise HTTPException(status_code=409, detail="Tagihan belum lulus Three-Way Match")
 
     bill.status = "PAID"
-    post_journal(
-        db,
-        entry_date=date.today(),
-        source_type="VENDOR_PAYMENT",
-        source_id=bill.bill_no,
-        rule_code="AP-PAY",
-        description=f"Pembayaran vendor {bill.vendor_code} untuk {bill.po_no}",
-        lines=[("2100", int(bill.total), 0), ("1100", 0, int(bill.total))],
-    )
+    try:
+        post_journal(
+            db,
+            entry_date=date.today(),
+            source_type="VENDOR_PAYMENT",
+            source_id=bill.bill_no,
+            rule_code="AP-PAY",
+            description=f"Pembayaran vendor {bill.vendor_code} untuk {bill.po_no}",
+            lines=[("2100", int(bill.total), 0), ("1100", 0, int(bill.total))],
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     payload = {"bill_no": bill.bill_no, "po_no": bill.po_no, "amount": int(bill.total)}
     db.add(OutboxEvent(event_type="vendor.paid", correlation_id=bill.po_no, payload_json=json.dumps(payload)))
     db.commit()
@@ -895,11 +944,35 @@ async def receive_event(
                 match_status="PENDING",
                 status="OPEN",
             ))
+            cc = data.get("cost_center_code") or "CC-SCM"
+            budget = db.query(Budget).filter_by(cost_center_code=cc, fiscal_year=date.today().year).first()
+            if budget and subtotal > 0:
+                budget.committed_amount = int(budget.committed_amount) + subtotal
     elif event_type == "goods.received":
         po_no = data.get("po_no")
         bill = db.query(VendorBill).filter_by(po_no=po_no).first() if po_no else None
         if bill:
+            was_matched = bill.match_status == "MATCHED"
             bill.match_status = "MATCHED"
+            if not was_matched and int(bill.total) > 0:
+                ap_lines: list[tuple[str, int, int]] = [("1300", int(bill.subtotal), 0)]
+                if int(bill.tax_amount) > 0:
+                    ap_lines.append(("1400", int(bill.tax_amount), 0))
+                ap_lines.append(("2100", 0, int(bill.total)))
+                post_journal(
+                    db,
+                    entry_date=date.today(),
+                    source_type="VENDOR_BILL",
+                    source_id=bill.bill_no,
+                    rule_code="AP-INV",
+                    description=f"Penerimaan barang & pengakuan utang {bill.po_no} ({bill.vendor_code})",
+                    lines=ap_lines,
+                )
+                cc = data.get("cost_center_code") or "CC-SCM"
+                budget = db.query(Budget).filter_by(cost_center_code=cc, fiscal_year=date.today().year).first()
+                if budget and int(bill.subtotal) > 0:
+                    budget.committed_amount = max(0, int(budget.committed_amount) - int(bill.subtotal))
+                    budget.realized_amount = int(budget.realized_amount) + int(bill.subtotal)
 
     elif event_type == "payroll.approved":
         period = data.get("payroll_period", date.today().strftime("%Y-%m"))
