@@ -4,10 +4,17 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { FINANCE_ROLES, HRM_API, saveAuth } from "@/lib/auth";
 
+const DEMO_ACCOUNTS = [
+  { name: "Maya", role: "Manajer Keuangan", email: "maya@telkonusa.test", badge: "FINANCE_MANAGER" },
+  { name: "Fajar", role: "Staf AP", email: "fajar@telkonusa.test", badge: "AP_STAFF" },
+  { name: "Hendra", role: "Direktur Utama", email: "hendra@telkonusa.test", badge: "DIRECTOR" },
+];
+
 export default function FinanceLoginPage() {
   const router = useRouter();
   const [email, setEmail] = useState("maya@telkonusa.test");
   const [password, setPassword] = useState("");
+  const [showPw, setShowPw] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -19,12 +26,14 @@ export default function FinanceLoginPage() {
       const res = await fetch(`${HRM_API}/api/v1/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password }),
+        body: JSON.stringify({ email: email.trim(), password }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error?.message || data.detail || "Email atau password salah");
       if (!FINANCE_ROLES.includes(data.user.role)) {
-        throw new Error(`Akun Anda (${data.user.role}) tidak memiliki izin ke Finance Accounting Suite. Gunakan Portal Karyawan (:3002/karyawan) atau dashboard divisi Anda.`);
+        throw new Error(
+          `Akun Anda (${data.user.role}) tidak memiliki izin ke Finance Accounting Suite. Gunakan Portal Karyawan atau dashboard divisi Anda.`
+        );
       }
       saveAuth(data.access_token, data.user);
       router.push("/");
@@ -36,48 +45,122 @@ export default function FinanceLoginPage() {
   }
 
   return (
-    <div className="min-h-screen bg-[#090D16] flex items-center justify-center p-6">
-      <div className="max-w-md w-full bg-white rounded-3xl p-8 shadow-2xl border border-slate-200">
-        <div className="flex items-center justify-between mb-6">
-          <img src="/brand/logos/telconusa-orbit-light.svg" alt="TelcoNusa" className="h-8 w-auto" />
-          <span className="px-2.5 py-1 rounded-md bg-rose-50 text-[#9F1239] font-mono-num text-[10px] font-extrabold">
-            TREASURY &amp; GL
-          </span>
+    <div className="min-h-screen bg-[#F3F5F9] flex items-center justify-center p-4 sm:p-6">
+      <div className="animate-fade-in grid w-full max-w-4xl grid-cols-1 overflow-hidden rounded-3xl border border-[#E6E9F0] bg-white shadow-xl shadow-slate-900/5 md:grid-cols-12">
+        {/* Left Brand Panel */}
+        <div className="relative flex flex-col justify-between bg-[#0F172A] p-8 text-white md:col-span-5">
+          <div>
+            <img src="/brand/logos/telconusa-orbit-dark.svg" alt="TelcoNusa" className="h-8 w-auto" />
+            <div className="mt-8 inline-flex items-center gap-2 rounded-full bg-white/10 px-3 py-1 text-[11px] font-semibold text-rose-300">
+              <span className="h-1.5 w-1.5 rounded-full bg-[#E11D2E]" />
+              Finance &amp; Accounting Suite
+            </div>
+            <h1 className="mt-4 font-display text-2xl font-extrabold leading-tight tracking-tight">
+              Kendali Treasury, Buku Besar &amp; Persetujuan Anggaran.
+            </h1>
+            <p className="mt-3 text-xs leading-relaxed text-slate-400">
+              Terintegrasi real-time dengan CRM, SCM, dan HRM melalui jurnal akrual otomatis, three-way match, serta neraca saldo seimbang.
+            </p>
+          </div>
+
+          <div className="mt-8 space-y-2.5 border-t border-white/10 pt-5 text-xs text-slate-300">
+            <div className="flex items-center gap-2.5">
+              <span className="grid h-6 w-6 place-items-center rounded-lg bg-emerald-500/15 text-emerald-400 font-bold">✓</span>
+              <span>Otomasi Jurnal AR, AP, Komisi &amp; Payroll</span>
+            </div>
+            <div className="flex items-center gap-2.5">
+              <span className="grid h-6 w-6 place-items-center rounded-lg bg-sky-500/15 text-sky-400 font-bold">✓</span>
+              <span>Persetujuan PO SCM &amp; Payroll HRM</span>
+            </div>
+            <div className="flex items-center gap-2.5">
+              <span className="grid h-6 w-6 place-items-center rounded-lg bg-rose-500/15 text-rose-400 font-bold">✓</span>
+              <span>Autentikasi Terpusat (HRM SSO)</span>
+            </div>
+          </div>
         </div>
 
-        <h1 className="font-display text-xl font-extrabold text-slate-900">
-          Enterprise Finance &amp; Accounting Suite
-        </h1>
-        <p className="text-xs text-slate-500 mt-1 mb-6">
-          Kelompok 3 · Login terpusat via HRM Identity untuk akses AR, AP, Buku Besar, &amp; Laporan Keuangan.
-        </p>
-
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1">Email Korporat</label>
-            <input required type="email" value={email} onChange={(e) => setEmail(e.target.value)} className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm" />
-          </div>
-          <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1">Password</label>
-            <input required type="password" value={password} onChange={(e) => setPassword(e.target.value)} className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm" />
+        {/* Right Login Form */}
+        <div className="flex flex-col justify-center p-8 sm:p-10 md:col-span-7">
+          <div className="mb-6">
+            <h2 className="font-display text-xl font-extrabold text-slate-900">Masuk ke Finance Suite</h2>
+            <p className="mt-1 text-xs text-slate-500">
+              Gunakan akun karyawan divisi Keuangan atau Direksi PT TelkoNusa Digital.
+            </p>
           </div>
 
-          {error && <div className="rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs p-3">{error}</div>}
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <div>
+              <label className="mb-1.5 block text-xs font-semibold text-slate-700">Email Korporat</label>
+              <input
+                required
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="nama@telkonusa.test"
+                className="w-full rounded-xl border border-[#D5DBE6] bg-[#F7F8FB] px-3.5 py-2.5 text-sm text-slate-900 outline-none transition focus:border-[#E11D2E] focus:bg-white focus:ring-3 focus:ring-rose-100"
+              />
+            </div>
 
-          <button disabled={loading} type="submit" className="w-full py-3 rounded-xl bg-[#0F172A] hover:bg-[#E11D2E] text-white font-display font-bold text-sm transition cursor-pointer">
-            {loading ? "Memverifikasi..." : "Masuk Sistem Keuangan"}
-          </button>
-        </form>
+            <div>
+              <div className="mb-1.5 flex items-center justify-between">
+                <label className="text-xs font-semibold text-slate-700">Password</label>
+                <button
+                  type="button"
+                  onClick={() => setShowPw((s) => !s)}
+                  className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
+                >
+                  {showPw ? "Sembunyikan" : "Tampilkan"}
+                </button>
+              </div>
+              <input
+                required
+                type={showPw ? "text" : "password"}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Masukkan password HRM"
+                className="w-full rounded-xl border border-[#D5DBE6] bg-[#F7F8FB] px-3.5 py-2.5 text-sm text-slate-900 outline-none transition focus:border-[#E11D2E] focus:bg-white focus:ring-3 focus:ring-rose-100"
+              />
+            </div>
 
-        <div className="mt-6 pt-4 border-t border-slate-100 text-[11px]">
-          <div className="text-slate-400 mb-2">Akun demo (password: HRM_DEMO_PASSWORD):</div>
-          <div className="flex flex-wrap gap-2">
-            <button type="button" onClick={() => setEmail("maya@telkonusa.test")} className="px-2.5 py-1 rounded-lg bg-rose-50 text-[#9F1239] font-bold cursor-pointer">
-              Maya (Manajer Keuangan)
+            {error && (
+              <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700">
+                {error}
+              </div>
+            )}
+
+            <button
+              disabled={loading}
+              type="submit"
+              className="w-full rounded-xl bg-[#E11D2E] py-3 font-display text-sm font-bold text-white shadow-sm shadow-rose-600/20 transition hover:bg-[#BE123C] disabled:opacity-50 cursor-pointer"
+            >
+              {loading ? "Memverifikasi HRM SSO..." : "Masuk Sistem Keuangan"}
             </button>
-            <button type="button" onClick={() => setEmail("hendra@telkonusa.test")} className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 font-semibold cursor-pointer">
-              Hendra (Direktur Utama)
-            </button>
+          </form>
+
+          <div className="mt-6 border-t border-[#E6E9F0] pt-5">
+            <div className="mb-2.5 text-[11px] font-semibold text-slate-400">
+              Pilih cepat akun demo (password: HRM_DEMO_PASSWORD)
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              {DEMO_ACCOUNTS.map((acc) => {
+                const active = email === acc.email;
+                return (
+                  <button
+                    key={acc.email}
+                    type="button"
+                    onClick={() => setEmail(acc.email)}
+                    className={`rounded-xl border px-3 py-2 text-left transition cursor-pointer ${
+                      active
+                        ? "border-[#E11D2E] bg-rose-50/70 text-slate-900"
+                        : "border-[#E6E9F0] bg-[#F7F8FB] text-slate-700 hover:border-slate-300 hover:bg-white"
+                    }`}
+                  >
+                    <div className="text-xs font-bold">{acc.name}</div>
+                    <div className="text-[11px] text-slate-500">{acc.role}</div>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
       </div>

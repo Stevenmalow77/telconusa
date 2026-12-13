@@ -845,6 +845,41 @@ async def receive_event(
             await publish_event("invoice.issued", "finance", order_no, issued_payload)
             return {"status": "processed", "invoice_no": inv_no}
 
+    elif event_type == "subscription.activated":
+        order_no = data.get("order_no")
+        sub_code = data.get("subscription_code")
+        inv = (
+            db.query(Invoice).filter_by(order_no=order_no).first()
+            if order_no
+            else (db.query(Invoice).filter_by(subscription_code=sub_code).first() if sub_code else None)
+        )
+        if inv and int(inv.subtotal) > 0:
+            if sub_code and not inv.subscription_code:
+                inv.subscription_code = sub_code
+            already_recognized = (
+                db.query(JournalEntry)
+                .filter_by(source_type="REVENUE", source_id=inv.invoice_no, rule_code="REV-REC")
+                .first()
+            )
+            if not already_recognized:
+                subtotal = int(inv.subtotal)
+                monthly = int(data.get("monthly_price") or inv.monthly_price or subtotal)
+                sub_rev = min(monthly, subtotal) if monthly > 0 else subtotal
+                install_rev = subtotal - sub_rev
+                lines: list[tuple[str, int, int]] = [("2500", subtotal, 0), ("4100", 0, sub_rev)]
+                if install_rev > 0:
+                    lines.append(("4200", 0, install_rev))
+                post_journal(
+                    db,
+                    entry_date=date.today(),
+                    source_type="REVENUE",
+                    source_id=inv.invoice_no,
+                    rule_code="REV-REC",
+                    description=f"Pengakuan pendapatan langganan {sub_code or inv.order_no} ({data.get('sku') or inv.business_line})",
+                    lines=lines,
+                    business_line=inv.business_line,
+                )
+
     elif event_type == "po.approved":
         po_no = data.get("po_no")
         if po_no and not db.query(VendorBill).filter_by(po_no=po_no).first():

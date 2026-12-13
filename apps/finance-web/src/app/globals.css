@@ -1,4 +1,56 @@
 @import "tailwindcss";
-body { font-family: var(--font-inter), system-ui, sans-serif; background: #F8FAFC; color: #0F172A; }
-h1, h2, h3, h4, .font-display { font-family: var(--font-jakarta), system-ui, sans-serif; }
-.font-mono-num { font-family: var(--font-mono), ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+
+:root {
+  --bg: #f3f5f9;
+  --surface: #ffffff;
+  --surface-2: #f7f8fb;
+  --line: #e6e9f0;
+  --line-strong: #d5dbe6;
+  --ink: #0f172a;
+  --muted: #5b6476;
+  --faint: #8790a2;
+  --brand: #e11d2e;
+  --brand-hover: #be123c;
+  --brand-soft: #fff1f2;
+}
+
+html {
+  scrollbar-color: #cbd5e1 transparent;
+  scrollbar-width: thin;
+}
+
+body {
+  font-family: var(--font-inter), system-ui, sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+  font-variant-numeric: tabular-nums;
+}
+
+h1,
+h2,
+h3,
+h4,
+.font-display {
+  font-family: var(--font-jakarta), system-ui, sans-serif;
+}
+
+.font-mono-num {
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-in {
+  animation: fadeIn 0.25s cubic-bezier(0.23, 1, 0.32, 1) both;
+}

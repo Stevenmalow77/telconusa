@@ -1,125 +1,160 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  IconAlert,
+  IconBook,
+  IconCheck,
+  IconChevronDown,
+  IconLink,
+  IconLock,
+  IconLogout,
+  IconMenu,
+  IconOverview,
+  IconPanelLeft,
+  IconPie,
+  IconReceipt,
+  IconRefresh,
+  IconScale,
+  IconSearch,
+  IconTrendingDown,
+  IconTrendingUp,
+  IconUnlock,
+  IconUser,
+  IconWallet,
+  IconX,
+} from "@/components/Icons";
+import { ConfirmPaymentModal } from "@/components/ConfirmPaymentModal";
+import { RejectModal } from "@/components/RejectModal";
+import { StatusPill } from "@/components/StatusPill";
+import { ToastStack, type ToastItem } from "@/components/Toast";
 import { FINANCE_API, FINANCE_ROLES, buildEmployeeSsoUrl, clearAuth, formatIDR, getAuth } from "@/lib/auth";
 
 type FinModule = "overview" | "ar" | "ap" | "gl" | "budget" | "koneksi";
+
+const TAB_META: Record<FinModule, { title: string; subtitle: string }> = {
+  overview: {
+    title: "Ringkasan & Laporan Keuangan",
+    subtitle: "Ikhtisar posisi kas, laba rugi SAK, dan neraca saldo real-time",
+  },
+  ar: {
+    title: "Piutang Pelanggan (AR) & Virtual Account",
+    subtitle: "Aging piutang, daftar tagihan pelanggan, dan verifikasi pembayaran VA",
+  },
+  ap: {
+    title: "Utang, Payroll & Persetujuan PO",
+    subtitle: "Otorisasi payroll HRM, persetujuan PO SCM, dan three-way match vendor",
+  },
+  gl: {
+    title: "Buku Besar (GL) & Periode Fiskal",
+    subtitle: "Jurnal akrual otomatis double-entry dan kontrol penguncian periode",
+  },
+  budget: {
+    title: "Anggaran & Cost Center",
+    subtitle: "Monitoring serapan anggaran 2026 dan simulator API cek pagu",
+  },
+  koneksi: {
+    title: "Koneksi Layanan Antar-Modul",
+    subtitle: "Konfigurasi alamat runtime untuk integrasi CRM, HRM, dan SCM",
+  },
+};
+
+function initialsOf(name?: string) {
+  if (!name) return "FN";
+  return name
+    .split(" ")
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((p) => p[0]?.toUpperCase())
+    .join("");
+}
 
 export default function FinanceAccountingSuitePage() {
   const router = useRouter();
   const [user, setUser] = useState<any>(null);
   const [token, setToken] = useState<string | null>(null);
   const [data, setData] = useState<any>(null);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+
   const [pendingPos, setPendingPos] = useState<any[]>([]);
   const [pendingPayroll, setPendingPayroll] = useState<any[]>([]);
   const [endpoints, setEndpoints] = useState<Record<string, string>>({});
+  const [endpointTests, setEndpointTests] = useState<Record<string, { ok: boolean; detail: string; latency_ms?: number }>>({});
+
   const [tab, setTab] = useState<FinModule>("overview");
+  const [collapsed, setCollapsed] = useState(false);
+  const [mobileOpen, setMobileOpen] = useState(false);
   const [expandedJe, setExpandedJe] = useState<string | null>("JE-000001");
-  const [msg, setMsg] = useState<string | null>(null);
+  const [rejectingRunId, setRejectingRunId] = useState<string | null>(null);
+  const [confirmingInvoice, setConfirmingInvoice] = useState<any | null>(null);
+
+  // Filters & search
+  const [tbFilter, setTbFilter] = useState<string>("ALL");
+  const [tbSearch, setTbSearch] = useState("");
+  const [arFilter, setArFilter] = useState<string>("ALL");
+  const [arSearch, setArSearch] = useState("");
+  const [apSearch, setApSearch] = useState("");
+  const [glSearch, setGlSearch] = useState("");
 
   // Budget simulator
   const [simCC, setSimCC] = useState("CC-SCM");
   const [simAmount, setSimAmount] = useState(15000000);
   const [simResult, setSimResult] = useState<any>(null);
 
-  async function loadSummary(t: string) {
-    const res = await fetch(`${FINANCE_API}/api/v1/dashboard/summary`, {
-      headers: { Authorization: `Bearer ${t}` },
-      cache: "no-store",
-    });
-    if (res.status === 401 || res.status === 403) {
-      clearAuth();
-      router.replace("/login");
-      return;
-    }
-    if (res.ok) setData(await res.json());
-    fetch(`${FINANCE_API}/api/v1/settings/endpoints`, {
-      headers: { Authorization: `Bearer ${t}` },
-      cache: "no-store",
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => d && setEndpoints(d.endpoints || {}))
-      .catch(() => {});
-    fetch(`${FINANCE_API}/api/v1/purchase-orders/pending`, {
-      headers: { Authorization: `Bearer ${t}` },
-      cache: "no-store",
-    })
-      .then((r) => (r.ok ? r.json() : []))
-      .then(setPendingPos)
-      .catch(() => setPendingPos([]));
-    fetch(`${FINANCE_API}/api/v1/payroll-runs/pending`, {
-      headers: { Authorization: `Bearer ${t}` },
-      cache: "no-store",
-    })
-      .then((r) => (r.ok ? r.json() : []))
-      .then(setPendingPayroll)
-      .catch(() => setPendingPayroll([]));
+  // Toasts
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  function pushToast(text: string, tone: ToastItem["tone"] = "success") {
+    const id = Date.now() + Math.floor(Math.random() * 1000);
+    setToasts((prev) => [...prev.slice(-3), { id, tone, text }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+    }, 5200);
   }
 
-  async function decidePayroll(runId: string, action: "approve" | "reject") {
-    if (!token) return;
-    let note: string | null = null;
-    if (action === "reject") {
-      note = window.prompt(`Alasan menolak payroll ${runId} (dikirim ke HRM):`);
-      if (!note) return;
-    }
-    const res = await fetch(`${FINANCE_API}/api/v1/payroll-runs/${runId}/decision`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ action, note }),
-    });
-    const body = await res.json().catch(() => null);
-    if (res.ok) {
-      setMsg(action === "approve"
-        ? `Payroll ${runId} disetujui dan dibayar ${formatIDR(body.net_pay)} (${body.journal_no}). HRM menerbitkan slip gaji.`
-        : `Payroll ${runId} ditolak dan dikembalikan ke HRM (${body.journal_no}).`);
-      loadSummary(token);
-    } else {
-      const d = body?.detail;
-      setMsg(d?.message || (typeof d === "string" ? d : null) || "Gagal memproses payroll.");
-    }
-  }
+  async function loadSummary(t: string, silent = false) {
+    if (!silent) setLoading(true);
+    else setRefreshing(true);
+    try {
+      const res = await fetch(`${FINANCE_API}/api/v1/dashboard/summary`, {
+        headers: { Authorization: `Bearer ${t}` },
+        cache: "no-store",
+      });
+      if (res.status === 401 || res.status === 403) {
+        clearAuth();
+        router.replace("/login");
+        return;
+      }
+      if (res.ok) setData(await res.json());
 
-  async function saveEndpoints() {
-    if (!token) return;
-    const res = await fetch(`${FINANCE_API}/api/v1/settings/endpoints`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify(endpoints),
-    });
-    const body = await res.json().catch(() => null);
-    if (res.ok) {
-      setEndpoints(body.endpoints || endpoints);
-      setMsg("Base URL tersimpan dan langsung dipakai Finance.");
-    } else setMsg(body?.detail || "Gagal menyimpan URL.");
-  }
-
-  async function testEndpoint(name: string) {
-    if (!token) return;
-    const res = await fetch(`${FINANCE_API}/api/v1/settings/endpoints/test`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ name, base_url: endpoints[name] || "" }),
-    });
-    const body = await res.json().catch(() => null);
-    setMsg(res.ok ? `${name.toUpperCase()}: ${body.ok ? "terhubung" : "gagal"} (${body.detail}, ${body.latency_ms} ms)` : body?.detail || "Gagal menguji.");
-  }
-
-  async function decidePo(poNo: string, action: "approve" | "reject") {
-    if (!token) return;
-    const res = await fetch(`${FINANCE_API}/api/v1/purchase-orders/${poNo}/decision`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ action, comment: action === "approve" ? "Disetujui Finance." : "Ditolak Finance." }),
-    });
-    if (res.ok) {
-      const json = await res.json();
-      setMsg(`PO ${poNo} ${json.status === "APPROVED" ? "disetujui penuh" : action === "approve" ? "disetujui, menunggu penyetuju berikutnya" : "ditolak"}.`);
-      loadSummary(token);
-    } else {
-      const err = await res.json().catch(() => null);
-      setMsg(err?.detail?.message || err?.detail || "Gagal memproses PO.");
+      await Promise.all([
+        fetch(`${FINANCE_API}/api/v1/settings/endpoints`, {
+          headers: { Authorization: `Bearer ${t}` },
+          cache: "no-store",
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => d && setEndpoints(d.endpoints || {}))
+          .catch(() => {}),
+        fetch(`${FINANCE_API}/api/v1/purchase-orders/pending`, {
+          headers: { Authorization: `Bearer ${t}` },
+          cache: "no-store",
+        })
+          .then((r) => (r.ok ? r.json() : []))
+          .then(setPendingPos)
+          .catch(() => setPendingPos([])),
+        fetch(`${FINANCE_API}/api/v1/payroll-runs/pending`, {
+          headers: { Authorization: `Bearer ${t}` },
+          cache: "no-store",
+        })
+          .then((r) => (r.ok ? r.json() : []))
+          .then(setPendingPayroll)
+          .catch(() => setPendingPayroll([])),
+      ]);
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
     }
   }
 
@@ -132,518 +167,1573 @@ export default function FinanceAccountingSuitePage() {
     setToken(t);
     setUser(u);
     loadSummary(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function simulatePay(invoiceNo: string) {
+  async function decidePayroll(runId: string, action: "approve" | "reject", note?: string | null) {
     if (!token) return;
-    const res = await fetch(`${FINANCE_API}/api/v1/invoices/${invoiceNo}/pay`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (res.ok) {
-      setMsg(`Pembayaran VA ${invoiceNo} terverifikasi! Jurnal AR-PAY & insentif COM-FIN (10%) terposting otomatis.`);
-      loadSummary(token);
+    setBusyKey(`pay-${runId}`);
+    try {
+      const res = await fetch(`${FINANCE_API}/api/v1/payroll-runs/${runId}/decision`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ action, note: note ?? null }),
+      });
+      const body = await res.json().catch(() => null);
+      if (res.ok) {
+        pushToast(
+          action === "approve"
+            ? `Payroll ${runId} disetujui & dibayar ${formatIDR(body.net_pay)} (${body.journal_no}). Slip gaji diterbitkan HRM.`
+            : `Payroll ${runId} ditolak & dikembalikan ke HRM (${body.journal_no}).`,
+          action === "approve" ? "success" : "info"
+        );
+        setRejectingRunId(null);
+        await loadSummary(token, true);
+      } else {
+        const d = body?.detail;
+        pushToast(d?.message || (typeof d === "string" ? d : null) || "Gagal memproses payroll.", "error");
+      }
+    } finally {
+      setBusyKey(null);
     }
+  }
+
+  async function saveEndpoints() {
+    if (!token) return;
+    setBusyKey("save-endpoints");
+    try {
+      const res = await fetch(`${FINANCE_API}/api/v1/settings/endpoints`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify(endpoints),
+      });
+      const body = await res.json().catch(() => null);
+      if (res.ok) {
+        setEndpoints(body.endpoints || endpoints);
+        pushToast("Base URL layanan tersimpan dan langsung aktif.", "success");
+      } else {
+        pushToast(body?.detail || "Gagal menyimpan URL.", "error");
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function testEndpoint(name: string) {
+    if (!token) return;
+    setBusyKey(`test-${name}`);
+    try {
+      const res = await fetch(`${FINANCE_API}/api/v1/settings/endpoints/test`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ name, base_url: endpoints[name] || "" }),
+      });
+      const body = await res.json().catch(() => null);
+      if (res.ok && body) {
+        setEndpointTests((prev) => ({
+          ...prev,
+          [name]: { ok: Boolean(body.ok), detail: body.detail, latency_ms: body.latency_ms },
+        }));
+        pushToast(
+          `${name.toUpperCase()}: ${body.ok ? "Terhubung" : "Gagal"} (${body.detail}, ${body.latency_ms} ms)`,
+          body.ok ? "success" : "error"
+        );
+      } else {
+        pushToast(body?.detail || "Gagal menguji koneksi.", "error");
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function decidePo(poNo: string, action: "approve" | "reject") {
+    if (!token) return;
+    setBusyKey(`po-${poNo}`);
+    try {
+      const res = await fetch(`${FINANCE_API}/api/v1/purchase-orders/${poNo}/decision`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          action,
+          comment: action === "approve" ? "Disetujui Finance." : "Ditolak Finance.",
+        }),
+      });
+      if (res.ok) {
+        const json = await res.json();
+        pushToast(
+          `PO ${poNo} ${
+            json.status === "APPROVED"
+              ? "disetujui penuh"
+              : action === "approve"
+                ? "disetujui, menunggu penyetuju berikutnya"
+                : "ditolak"
+          }.`,
+          action === "approve" ? "success" : "info"
+        );
+        await loadSummary(token, true);
+      } else {
+        const err = await res.json().catch(() => null);
+        pushToast(err?.detail?.message || err?.detail || "Gagal memproses PO.", "error");
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  const role = user?.role || "";
+  const canManageAr = ["AR_STAFF", "FINANCE_MANAGER"].includes(role);
+  const canManageAp = ["AP_STAFF", "FINANCE_MANAGER"].includes(role);
+  const canApprovePoAndPayroll = ["FINANCE_MANAGER", "DIRECTOR"].includes(role);
+  const canManagePeriods = ["ACCOUNTANT", "FINANCE_MANAGER", "DIRECTOR"].includes(role);
+
+  async function sendInvoice(invoiceNo: string) {
+    if (!token) return;
+    setBusyKey(`send-${invoiceNo}`);
+    try {
+      const res = await fetch(`${FINANCE_API}/api/v1/invoices/${invoiceNo}/send`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const body = await res.json().catch(() => null);
+      if (res.ok) {
+        pushToast(`Invoice ${invoiceNo} resmi dikirim (ISSUED). Jurnal AR-INV terposting & event invoice.issued dikirim ke CRM.`, "success");
+        await loadSummary(token, true);
+      } else {
+        pushToast(body?.detail?.message || body?.detail || "Gagal mengirim invoice.", "error");
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function confirmPayment(invoiceNo: string, amount: number, bankReference: string) {
+    if (!token) return;
+    setBusyKey(`inv-${invoiceNo}`);
+    try {
+      const res = await fetch(`${FINANCE_API}/api/v1/invoices/${invoiceNo}/confirm-payment`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ amount, bank_reference: bankReference }),
+      });
+      const body = await res.json().catch(() => null);
+      if (res.ok) {
+        setConfirmingInvoice(null);
+        pushToast(
+          body?.status === "PAID"
+            ? `Pembayaran ${invoiceNo} LUNAS (${formatIDR(amount)}, ref: ${bankReference}). Jurnal AR-PAY terposting & invoice.paid dikirim ke CRM.`
+            : `Pembayaran sebagian ${invoiceNo} (${formatIDR(amount)}) tercatat (PARTIALLY_PAID).`,
+          "success"
+        );
+        await loadSummary(token, true);
+      } else {
+        pushToast(body?.detail?.message || body?.detail || "Gagal mengonfirmasi pembayaran.", "error");
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  function exportTrialBalanceCsv() {
+    const rows = data?.trial_balance?.accounts || [];
+    if (!rows.length) return;
+    const header = ["Kode Akun", "Nama Akun", "Tipe", "Debit", "Kredit"];
+    const lines = [
+      header.join(","),
+      ...rows.map((a: any) =>
+        [a.account_code, `"${String(a.account_name).replace(/"/g, '""')}"`, a.account_type, a.debit || 0, a.credit || 0].join(",")
+      ),
+    ];
+    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `neraca-saldo-telconusa-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    pushToast("Neraca Saldo berhasil diekspor ke CSV.", "info");
   }
 
   async function payVendorBill(billNo: string) {
     if (!token) return;
-    const res = await fetch(`${FINANCE_API}/api/v1/vendor-bills/${billNo}/pay`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (res.ok) {
-      setMsg(`Tagihan vendor ${billNo} dibayar! Jurnal AP-PAY terposting & event vendor.paid dikirim ke SCM.`);
-      loadSummary(token);
+    setBusyKey(`bill-${billNo}`);
+    try {
+      const res = await fetch(`${FINANCE_API}/api/v1/vendor-bills/${billNo}/pay`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        pushToast(`Tagihan vendor ${billNo} dibayar! Jurnal AP-PAY terposting & event vendor.paid dikirim ke SCM.`, "success");
+        await loadSummary(token, true);
+      } else {
+        pushToast("Gagal memproses pembayaran vendor.", "error");
+      }
+    } finally {
+      setBusyKey(null);
     }
   }
 
   async function togglePeriod(periodCode: string) {
     if (!token) return;
-    const res = await fetch(`${FINANCE_API}/api/v1/periods/${periodCode}/toggle`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (res.ok) {
-      const json = await res.json();
-      setMsg(`Periode fiskal ${json.period_code} diubah menjadi ${json.status}.`);
-      loadSummary(token);
+    setBusyKey(`fp-${periodCode}`);
+    try {
+      const res = await fetch(`${FINANCE_API}/api/v1/periods/${periodCode}/toggle`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const json = await res.json();
+        pushToast(`Periode fiskal ${json.period_code} diubah menjadi ${json.status}.`, "info");
+        await loadSummary(token, true);
+      }
+    } finally {
+      setBusyKey(null);
     }
   }
 
   async function checkBudgetSim(e: React.FormEvent) {
     e.preventDefault();
-    const res = await fetch(`${FINANCE_API}/api/v1/budgets/check`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cost_center_code: simCC, amount: simAmount }),
+    setBusyKey("sim-budget");
+    try {
+      const res = await fetch(`${FINANCE_API}/api/v1/budgets/check`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cost_center_code: simCC, amount: simAmount }),
+      });
+      if (res.ok) setSimResult(await res.json());
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  // Derived metrics & filters
+  const unpaidInvoicesCount = useMemo(
+    () => (data?.invoices || []).filter((i: any) => i.status !== "PAID").length,
+    [data]
+  );
+  const openVendorBillsCount = useMemo(
+    () => (data?.vendor_bills || []).filter((b: any) => b.status !== "PAID").length,
+    [data]
+  );
+  const apActionCount = pendingPayroll.length + pendingPos.length + openVendorBillsCount;
+
+  const filteredTrialBalance = useMemo(() => {
+    const q = tbSearch.trim().toLowerCase();
+    return (data?.trial_balance?.accounts || []).filter((a: any) => {
+      if (tbFilter !== "ALL" && a.account_type !== tbFilter) return false;
+      if (!q) return true;
+      return (
+        String(a.account_code).toLowerCase().includes(q) ||
+        String(a.account_name).toLowerCase().includes(q)
+      );
     });
-    if (res.ok) setSimResult(await res.json());
+  }, [data, tbFilter, tbSearch]);
+
+  const filteredInvoices = useMemo(() => {
+    const q = arSearch.trim().toLowerCase();
+    return (data?.invoices || []).filter((inv: any) => {
+      if (arFilter === "PAID" && inv.status !== "PAID") return false;
+      if (arFilter === "UNPAID" && inv.status === "PAID") return false;
+      if (!q) return true;
+      return (
+        String(inv.invoice_no).toLowerCase().includes(q) ||
+        String(inv.order_no).toLowerCase().includes(q) ||
+        String(inv.customer_name).toLowerCase().includes(q) ||
+        String(inv.virtual_account).toLowerCase().includes(q)
+      );
+    });
+  }, [data, arFilter, arSearch]);
+
+  const filteredVendorBills = useMemo(() => {
+    const q = apSearch.trim().toLowerCase();
+    return (data?.vendor_bills || []).filter((b: any) => {
+      if (!q) return true;
+      return (
+        String(b.bill_no).toLowerCase().includes(q) ||
+        String(b.po_no).toLowerCase().includes(q) ||
+        String(b.vendor_code).toLowerCase().includes(q)
+      );
+    });
+  }, [data, apSearch]);
+
+  const filteredJournals = useMemo(() => {
+    const q = glSearch.trim().toLowerCase();
+    return (data?.journals || []).filter((j: any) => {
+      if (!q) return true;
+      return (
+        String(j.journal_no).toLowerCase().includes(q) ||
+        String(j.rule_code).toLowerCase().includes(q) ||
+        String(j.source_id).toLowerCase().includes(q) ||
+        String(j.description).toLowerCase().includes(q)
+      );
+    });
+  }, [data, glSearch]);
+
+  const navGroups = [
+    {
+      label: "Utama",
+      items: [
+        { id: "overview" as FinModule, label: "Ringkasan & Laporan", icon: IconOverview, badge: 0 },
+      ],
+    },
+    {
+      label: "Operasional",
+      items: [
+        { id: "ar" as FinModule, label: "Piutang (AR) & VA", icon: IconReceipt, badge: unpaidInvoicesCount },
+        { id: "ap" as FinModule, label: "Utang, Payroll & PO", icon: IconWallet, badge: apActionCount },
+        { id: "gl" as FinModule, label: "Buku Besar & Periode", icon: IconBook, badge: 0 },
+        { id: "budget" as FinModule, label: "Anggaran & Cost Center", icon: IconPie, badge: 0 },
+      ],
+    },
+    ...(["FINANCE_MANAGER", "DIRECTOR"].includes(user?.role)
+      ? [
+          {
+            label: "Sistem",
+            items: [{ id: "koneksi" as FinModule, label: "Koneksi Layanan", icon: IconLink, badge: 0 }],
+          },
+        ]
+      : []),
+  ];
+
+  const revenue = data?.kpis?.total_revenue_idr ?? 0;
+  const expense = data?.kpis?.total_expense_idr ?? 0;
+  const netProfit = data?.kpis?.net_profit_idr ?? 0;
+  const profitMargin = revenue > 0 ? Math.round((netProfit / revenue) * 100) : 0;
+  const expenseRatio = revenue > 0 ? Math.min(100, Math.round((expense / revenue) * 100)) : 0;
+
+  const agingTotal = (data?.aging_buckets || []).reduce((acc: number, item: any) => acc + (item.amount || 0), 0);
+
+  function selectTab(next: FinModule) {
+    setTab(next);
+    setMobileOpen(false);
   }
 
   return (
-    <div className="min-h-screen flex bg-[#F7F8FA] text-slate-900">
-      {/* Deep Obsidian Accounting Sidebar */}
-      <aside className="w-64 shrink-0 bg-[#090D16] text-slate-200 flex flex-col border-r border-slate-800">
-        <div className="p-5 border-b border-slate-800">
-          <img src="/brand/logos/telconusa-orbit-dark.svg" alt="TelcoNusa" className="h-8 w-auto" />
-          <div className="mt-2.5 text-[10px] font-mono-num uppercase tracking-widest text-rose-400 font-bold">
-            Finance Accounting Suite · :3004
+    <div className="min-h-screen flex bg-[#F3F5F9] text-[#0F172A]">
+      {/* Mobile Sidebar Backdrop */}
+      {mobileOpen && (
+        <div
+          className="fixed inset-0 z-30 bg-slate-950/40 backdrop-blur-[1px] lg:hidden"
+          onClick={() => setMobileOpen(false)}
+        />
+      )}
+
+      {/* Clean White Enterprise Sidebar (HRM-grade precision with TelcoNusa crimson accent) */}
+      <aside
+        className={`fixed inset-y-0 left-0 z-40 flex flex-col border-r border-[#E6E9F0] bg-white transition-all duration-200 lg:sticky lg:top-0 lg:h-screen ${
+          collapsed ? "w-[76px]" : "w-[264px]"
+        } ${mobileOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0"}`}
+      >
+        <div className={`flex items-center gap-3 px-4 py-5 ${collapsed ? "justify-center" : "justify-between"}`}>
+          <div className="flex items-center gap-2.5 min-w-0">
+            <img
+              src={collapsed ? "/brand/logos/telconusa-orbit-icon.svg" : "/brand/logos/telconusa-orbit-light.svg"}
+              alt="TelcoNusa"
+              className={collapsed ? "h-8 w-8 shrink-0" : "h-7 w-auto shrink-0"}
+            />
+            {!collapsed && (
+              <div className="min-w-0 border-l border-[#E6E9F0] pl-2.5">
+                <div className="font-display text-xs font-extrabold tracking-tight text-slate-900">Finance</div>
+                <div className="text-[11px] font-medium text-[#8790A2]">Treasury &amp; GL</div>
+              </div>
+            )}
           </div>
+          {!collapsed && (
+            <button
+              type="button"
+              onClick={() => setCollapsed(true)}
+              className="hidden h-8 w-8 place-items-center rounded-lg text-slate-400 hover:bg-[#F7F8FB] hover:text-slate-700 lg:grid cursor-pointer"
+              title="Ciutkan sidebar"
+            >
+              <IconPanelLeft />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setMobileOpen(false)}
+            className="grid h-8 w-8 place-items-center rounded-lg text-slate-400 hover:bg-[#F7F8FB] hover:text-slate-700 lg:hidden cursor-pointer"
+          >
+            <IconX />
+          </button>
         </div>
 
-        <nav className="flex-1 p-3 space-y-1">
-          {[
-            { id: "overview", label: "Ringkasan & Laporan" },
-            { id: "ar", label: "Piutang (AR) & VA" },
-            { id: "ap", label: "Utang (AP) & 3-Way Match" },
-            { id: "gl", label: "Buku Besar (GL) & Periode" },
-            { id: "budget", label: "Anggaran & Cost Center" },
-            ...(["FINANCE_MANAGER", "DIRECTOR"].includes(user?.role) ? [{ id: "koneksi", label: "Koneksi Layanan" }] : []),
-          ].map((m) => (
+        {collapsed && (
+          <div className="mb-2 flex justify-center">
             <button
-              key={m.id}
-              onClick={() => setTab(m.id as FinModule)}
-              className={`w-full text-left px-3.5 py-2.5 rounded-xl text-xs font-bold transition cursor-pointer ${
-                tab === m.id ? "bg-[#E11D2E] text-white" : "text-slate-300 hover:bg-slate-900 hover:text-white"
-              }`}
+              type="button"
+              onClick={() => setCollapsed(false)}
+              className="hidden h-8 w-8 place-items-center rounded-lg text-slate-400 hover:bg-[#F7F8FB] hover:text-slate-700 lg:grid cursor-pointer"
+              title="Lebarkan sidebar"
             >
-              {m.label}
+              <IconPanelLeft />
             </button>
+          </div>
+        )}
+
+        <nav className="flex-1 overflow-y-auto px-3 pb-4 space-y-4">
+          {navGroups.map((grp) => (
+            <div key={grp.label}>
+              {!collapsed && (
+                <div className="mb-1.5 px-3 text-[11px] font-semibold tracking-wide text-[#8790A2]">
+                  {grp.label}
+                </div>
+              )}
+              <div className="space-y-1">
+                {grp.items.map((item) => {
+                  const Icon = item.icon;
+                  const active = tab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => selectTab(item.id)}
+                      title={collapsed ? item.label : undefined}
+                      className={`group relative flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-[13px] font-semibold transition cursor-pointer ${
+                        collapsed ? "justify-center px-0" : ""
+                      } ${
+                        active
+                          ? "bg-[#FFF1F2] text-[#E11D2E]"
+                          : "text-[#5B6476] hover:bg-[#F7F8FB] hover:text-[#0F172A]"
+                      }`}
+                    >
+                      <Icon className={`h-[18px] w-[18px] shrink-0 ${active ? "text-[#E11D2E]" : "text-[#8790A2] group-hover:text-slate-700"}`} />
+                      {!collapsed && <span className="truncate">{item.label}</span>}
+                      {!collapsed && item.badge > 0 && (
+                        <span
+                          className={`ml-auto inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1.5 font-mono-num text-[11px] font-bold ${
+                            active ? "bg-[#E11D2E] text-white" : "bg-slate-100 text-slate-700"
+                          }`}
+                        >
+                          {item.badge}
+                        </span>
+                      )}
+                      {collapsed && item.badge > 0 && (
+                        <span className="absolute right-2.5 top-2 h-2 w-2 rounded-full bg-[#E11D2E]" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           ))}
         </nav>
 
-        <div className="p-4 border-t border-slate-800 space-y-2">
-          <a href={buildEmployeeSsoUrl(token)} className="block w-full text-center py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-bold text-white">
-            👤 Portal Karyawan Saya
-          </a>
-          <button onClick={() => { clearAuth(); router.push("/login"); }} className="block w-full py-1.5 text-xs text-slate-400 hover:text-white cursor-pointer">
-            Keluar Akun
-          </button>
+        {/* Sidebar Footer Profile */}
+        <div className="border-t border-[#E6E9F0] p-3 space-y-2">
+          {!collapsed && (
+            <div className="flex items-center gap-2.5 rounded-xl bg-[#F7F8FB] p-2.5">
+              <div className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[#0F172A] font-display text-xs font-bold text-white">
+                {initialsOf(user?.name)}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-xs font-bold text-slate-900">{user?.name || "Memuat..."}</div>
+                <div className="truncate font-mono-num text-[11px] text-[#8790A2]">{user?.role || "-"}</div>
+              </div>
+            </div>
+          )}
+
+          <div className={`flex gap-1.5 ${collapsed ? "flex-col items-center" : ""}`}>
+            <a
+              href={buildEmployeeSsoUrl(token)}
+              title="Portal Karyawan Saya (ESS)"
+              className={`inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#E6E9F0] bg-white text-xs font-semibold text-slate-700 transition hover:bg-[#F7F8FB] hover:text-slate-900 ${
+                collapsed ? "h-9 w-9" : "flex-1 py-2"
+              }`}
+            >
+              <IconUser className="h-3.5 w-3.5" />
+              {!collapsed && <span>Portal ESS</span>}
+            </a>
+            <button
+              type="button"
+              onClick={() => {
+                clearAuth();
+                router.push("/login");
+              }}
+              title="Keluar Akun"
+              className={`inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#E6E9F0] bg-white text-xs font-semibold text-slate-500 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 cursor-pointer ${
+                collapsed ? "h-9 w-9" : "px-3 py-2"
+              }`}
+            >
+              <IconLogout className="h-3.5 w-3.5" />
+              {!collapsed && <span>Keluar</span>}
+            </button>
+          </div>
         </div>
       </aside>
 
-      {/* Main Ledger Canvas */}
-      <div className="flex-1 min-w-0 flex flex-col">
-        <header className="bg-white border-b border-slate-200 px-8 py-4 flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h1 className="font-display text-xl font-extrabold text-slate-900">Sistem Informasi Keuangan (Kelompok 3)</h1>
-            <p className="text-xs text-slate-500">Pelaku: <strong>{user?.name}</strong> ({user?.role}) · Dasar Akrual · PPN 11%</p>
+      {/* Main Content Area */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Sticky Top Header */}
+        <header className="sticky top-0 z-20 flex h-[72px] items-center justify-between gap-4 border-b border-[#E6E9F0] bg-white/95 px-4 backdrop-blur sm:px-7">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileOpen(true)}
+              className="grid h-9 w-9 place-items-center rounded-xl border border-[#E6E9F0] text-slate-600 hover:bg-[#F7F8FB] lg:hidden cursor-pointer"
+              aria-label="Buka menu"
+            >
+              <IconMenu />
+            </button>
+            <div className="min-w-0">
+              <h1 className="truncate font-display text-lg font-extrabold tracking-tight text-slate-900">
+                {TAB_META[tab].title}
+              </h1>
+              <p className="hidden truncate text-xs text-[#8790A2] sm:block">{TAB_META[tab].subtitle}</p>
+            </div>
           </div>
-          <div className="flex items-center gap-2">
-            <span className={`px-3 py-1 rounded-full font-mono-num text-xs font-bold ${data?.kpis.trial_balance_balanced ? "bg-emerald-50 text-emerald-700 border border-emerald-200" : "bg-red-50 text-red-700"}`}>
-              {data?.kpis.trial_balance_balanced ? "✓ NERACA SALDO SEIMBANG (SELISIH Rp0)" : "MEMUAT..."}
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            <span
+              className={`hidden items-center gap-2 rounded-full px-3 py-1.5 text-xs font-semibold ring-1 ring-inset md:inline-flex ${
+                data?.kpis?.trial_balance_balanced
+                  ? "bg-emerald-50 text-emerald-700 ring-emerald-200/80"
+                  : "bg-slate-100 text-slate-600 ring-slate-200"
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  data?.kpis?.trial_balance_balanced ? "bg-emerald-500" : "bg-slate-400"
+                }`}
+              />
+              {data?.kpis?.trial_balance_balanced ? "Neraca Seimbang · Selisih Rp0" : "Memuat Neraca..."}
             </span>
+
+            <button
+              type="button"
+              onClick={() => token && loadSummary(token, true)}
+              disabled={refreshing}
+              className="inline-flex h-9 items-center gap-2 rounded-xl border border-[#E6E9F0] bg-white px-3 text-xs font-semibold text-slate-700 transition hover:bg-[#F7F8FB] disabled:opacity-60 cursor-pointer"
+            >
+              <IconRefresh className={`h-3.5 w-3.5 ${refreshing ? "animate-spin text-[#E11D2E]" : ""}`} />
+              <span className="hidden sm:inline">Muat Ulang</span>
+            </button>
           </div>
         </header>
 
-        <main className="p-8 max-w-7xl w-full mx-auto space-y-6">
-          {msg && <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-4 text-xs font-semibold text-emerald-800">{msg}</div>}
-
-          {/* Audit-Grade KPI Strip */}
-          <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
-            {[
-              { label: "Kas & Bank (1100)", val: data ? formatIDR(data.kpis.cash_balance_idr) : "-" },
-              { label: "Total Pendapatan", val: data ? formatIDR(data.kpis.total_revenue_idr) : "-" },
-              { label: "Total Beban & HPP", val: data ? formatIDR(data.kpis.total_expense_idr) : "-" },
-              { label: "Laba Bersih", val: data ? formatIDR(data.kpis.net_profit_idr) : "-" },
-              { label: "Piutang (AR)", val: data ? formatIDR(data.kpis.outstanding_ar_idr) : "-" },
-              { label: "Utang Vendor (AP)", val: data ? formatIDR(data.kpis.outstanding_ap_idr) : "-" },
-            ].map((k) => (
-              <div key={k.label} className="bg-white rounded-xl border border-slate-200 p-3.5">
-                <div className="text-[11px] font-semibold text-slate-500">{k.label}</div>
-                <div className="font-mono-num text-base font-extrabold text-slate-900 mt-1">{k.val}</div>
+        <main className="mx-auto w-full max-w-[1520px] flex-1 space-y-6 p-4 sm:p-7">
+          {/* Action-Required Alert Banner */}
+          {(pendingPayroll.length > 0 || pendingPos.length > 0) && tab !== "ap" && (
+            <div className="animate-fade-in flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200/90 bg-amber-50/70 px-5 py-3.5">
+              <div className="flex items-center gap-3 text-xs text-amber-900">
+                <span className="grid h-8 w-8 shrink-0 place-items-center rounded-xl bg-amber-100 text-amber-700">
+                  <IconAlert />
+                </span>
+                <div>
+                  <span className="font-bold">Menunggu Otorisasi Finance: </span>
+                  {pendingPayroll.length > 0 && <span>{pendingPayroll.length} Payroll HRM</span>}
+                  {pendingPayroll.length > 0 && pendingPos.length > 0 && <span> · </span>}
+                  {pendingPos.length > 0 && <span>{pendingPos.length} Purchase Order SCM</span>}
+                </div>
               </div>
-            ))}
+              <button
+                type="button"
+                onClick={() => setTab("ap")}
+                className="rounded-xl bg-amber-600 px-3.5 py-1.5 text-xs font-bold text-white transition hover:bg-amber-700 cursor-pointer"
+              >
+                Tinjau Sekarang →
+              </button>
+            </div>
+          )}
+
+          {/* Primary KPI Cards */}
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            {[
+              {
+                label: "Kas & Bank (1100)",
+                val: data ? formatIDR(data.kpis.cash_balance_idr) : "—",
+                sub: "Saldo likuiditas berjalan",
+                icon: IconWallet,
+                tile: "bg-sky-50 text-sky-600",
+                pill: "Dasar Akrual",
+              },
+              {
+                label: "Total Pendapatan",
+                val: data ? formatIDR(data.kpis.total_revenue_idr) : "—",
+                sub: `PPN 11% · ${(data?.invoices || []).length} invoice tercatat`,
+                icon: IconTrendingUp,
+                tile: "bg-emerald-50 text-emerald-600",
+                pill: "SAK",
+              },
+              {
+                label: "Total Beban & HPP",
+                val: data ? formatIDR(data.kpis.total_expense_idr) : "—",
+                sub: `Rasio beban ${expenseRatio}% dari pendapatan`,
+                icon: IconTrendingDown,
+                tile: "bg-rose-50 text-rose-600",
+                pill: `${expenseRatio}%`,
+              },
+              {
+                label: "Laba Bersih Berjalan",
+                val: data ? formatIDR(data.kpis.net_profit_idr) : "—",
+                sub: `Margin bersih ${profitMargin}%`,
+                icon: IconScale,
+                tile: "bg-indigo-50 text-indigo-600",
+                pill: `${profitMargin >= 0 ? "+" : ""}${profitMargin}%`,
+              },
+            ].map((k) => {
+              const Icon = k.icon;
+              return (
+                <div
+                  key={k.label}
+                  className="rounded-2xl border border-[#E6E9F0] bg-white p-5 shadow-[0_1px_2px_rgba(16,24,40,0.04)] transition hover:border-[#D5DBE6]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#5B6476]">{k.label}</span>
+                    <span className="rounded-full bg-[#F7F8FB] px-2 py-0.5 font-mono-num text-[11px] font-semibold text-[#5B6476]">
+                      {k.pill}
+                    </span>
+                  </div>
+                  <div className="mt-3.5 flex items-center gap-3">
+                    <div className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl ${k.tile}`}>
+                      <Icon className="h-5 w-5" />
+                    </div>
+                    <div className="min-w-0 font-mono-num text-xl font-extrabold tracking-tight text-slate-900 truncate">
+                      {loading && !data ? (
+                        <span className="inline-block h-6 w-28 animate-pulse rounded-lg bg-slate-100" />
+                      ) : (
+                        k.val
+                      )}
+                    </div>
+                  </div>
+                  <div className="mt-3 text-[11.5px] text-[#8790A2]">{k.sub}</div>
+                </div>
+              );
+            })}
           </div>
 
+          {/* Secondary AR / AP Quick Strip */}
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <button
+              type="button"
+              onClick={() => setTab("ar")}
+              className="flex items-center justify-between rounded-2xl border border-[#E6E9F0] bg-white px-5 py-4 text-left shadow-[0_1px_2px_rgba(16,24,40,0.04)] transition hover:border-slate-300 cursor-pointer"
+            >
+              <div>
+                <div className="text-xs font-semibold text-[#5B6476]">Piutang Usaha Belum Tertagih (AR)</div>
+                <div className="mt-1 font-mono-num text-lg font-extrabold text-slate-900">
+                  {data ? formatIDR(data.kpis.outstanding_ar_idr) : "—"}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <StatusPill
+                  status={unpaidInvoicesCount > 0 ? "UNPAID" : "PAID"}
+                  customLabel={unpaidInvoicesCount > 0 ? `${unpaidInvoicesCount} Invoice Aktif` : "Semua Lunas"}
+                />
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setTab("ap")}
+              className="flex items-center justify-between rounded-2xl border border-[#E6E9F0] bg-white px-5 py-4 text-left shadow-[0_1px_2px_rgba(16,24,40,0.04)] transition hover:border-slate-300 cursor-pointer"
+            >
+              <div>
+                <div className="text-xs font-semibold text-[#5B6476]">Utang Vendor Berjalan (AP)</div>
+                <div className="mt-1 font-mono-num text-lg font-extrabold text-slate-900">
+                  {data ? formatIDR(data.kpis.outstanding_ap_idr) : "—"}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <StatusPill
+                  status={apActionCount > 0 ? "PENDING" : "PAID"}
+                  customLabel={apActionCount > 0 ? `${apActionCount} Perlu Tindakan` : "Tidak Ada Antrean"}
+                />
+              </div>
+            </button>
+          </div>
+
+          {/* TAB: OVERVIEW */}
           {tab === "overview" && (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <div className="animate-fade-in grid grid-cols-1 gap-6 xl:grid-cols-12">
               {/* Income Statement Summary */}
-              <div className="lg:col-span-4 bg-white rounded-2xl border border-slate-200 p-6 space-y-3 h-fit">
-                <h2 className="font-display font-extrabold text-sm border-b border-slate-100 pb-2">Ringkasan Laba Rugi (SAK)</h2>
-                <div className="flex justify-between text-xs"><span>Pendapatan Usaha</span><span className="font-mono-num font-bold text-emerald-700">{data ? formatIDR(data.kpis.total_revenue_idr) : "-"}</span></div>
-                <div className="flex justify-between text-xs"><span>Beban Komisi, Penyusutan &amp; Ops</span><span className="font-mono-num font-bold text-red-600">-{data ? formatIDR(data.kpis.total_expense_idr) : "-"}</span></div>
-                <div className="flex justify-between text-sm font-extrabold pt-3 border-t border-slate-200">
-                  <span>Laba Periode Berjalan</span>
-                  <span className="font-mono-num text-[#E11D2E]">{data ? formatIDR(data.kpis.net_profit_idr) : "-"}</span>
+              <div className="rounded-2xl border border-[#E6E9F0] bg-white p-6 shadow-[0_1px_2px_rgba(16,24,40,0.04)] xl:col-span-4 h-fit space-y-5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h2 className="font-display text-sm font-bold text-slate-900">Ringkasan Laba Rugi (SAK)</h2>
+                    <p className="text-xs text-[#8790A2]">Periode berjalan 2026</p>
+                  </div>
+                  <StatusPill status="POSTED" customLabel="Akrual" />
+                </div>
+
+                {/* Visual Ratio Bar */}
+                <div className="space-y-2 rounded-xl bg-[#F7F8FB] p-4">
+                  <div className="flex items-center justify-between text-xs font-semibold">
+                    <span className="text-[#5B6476]">Komposisi Pendapatan vs Beban</span>
+                    <span className="font-mono-num text-slate-900">Margin {profitMargin}%</span>
+                  </div>
+                  <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-slate-200/80">
+                    <div
+                      className="bg-emerald-500 transition-all"
+                      style={{ width: `${Math.max(0, Math.min(100, 100 - expenseRatio))}%` }}
+                    />
+                    <div
+                      className="bg-[#E11D2E] transition-all"
+                      style={{ width: `${expenseRatio}%` }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] text-[#8790A2]">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                      Laba ({Math.max(0, 100 - expenseRatio)}%)
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="h-2 w-2 rounded-full bg-[#E11D2E]" />
+                      Beban ({expenseRatio}%)
+                    </span>
+                  </div>
+                </div>
+
+                <div className="space-y-3 text-xs">
+                  <div className="flex items-center justify-between py-1">
+                    <span className="text-[#5B6476]">Pendapatan Usaha</span>
+                    <span className="font-mono-num font-bold text-emerald-700">{data ? formatIDR(revenue) : "—"}</span>
+                  </div>
+                  <div className="flex items-center justify-between border-t border-[#E6E9F0] pt-3">
+                    <span className="text-[#5B6476]">Beban Komisi, Penyusutan &amp; Ops</span>
+                    <span className="font-mono-num font-bold text-rose-600">-{data ? formatIDR(expense) : "—"}</span>
+                  </div>
+                  <div className="flex items-center justify-between border-t border-slate-200 pt-3.5 text-sm font-extrabold">
+                    <span className="text-slate-900">Laba Periode Berjalan</span>
+                    <span className="font-mono-num text-[#E11D2E]">{data ? formatIDR(netProfit) : "—"}</span>
+                  </div>
                 </div>
               </div>
 
               {/* Full Trial Balance */}
-              <div className="lg:col-span-8 bg-white rounded-2xl border border-slate-200 overflow-hidden">
-                <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
-                  <h2 className="font-display font-bold text-sm">Neraca Saldo (Trial Balance)</h2>
-                  {data?.trial_balance && (
-                    <span className="font-mono-num text-xs font-bold text-emerald-700">
-                      Debit = Kredit = {formatIDR(data.trial_balance.total_debit)}
-                    </span>
-                  )}
-                </div>
-                <table className="w-full text-xs">
-                  <thead className="bg-slate-50 text-slate-500 uppercase">
-                    <tr>
-                      <th className="p-3 text-left">Kode</th>
-                      <th className="p-3 text-left">Nama Akun</th>
-                      <th className="p-3 text-left">Tipe</th>
-                      <th className="p-3 text-right">Debit</th>
-                      <th className="p-3 text-right">Kredit</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(data?.trial_balance?.accounts || []).map((a: any) => (
-                      <tr key={a.account_code} className="border-t border-slate-100">
-                        <td className="p-3 font-mono-num font-bold">{a.account_code}</td>
-                        <td className="p-3">{a.account_name}</td>
-                        <td className="p-3 text-[10px] font-mono-num text-slate-500">{a.account_type}</td>
-                        <td className="p-3 text-right font-mono-num">{a.debit ? formatIDR(a.debit) : "-"}</td>
-                        <td className="p-3 text-right font-mono-num">{a.credit ? formatIDR(a.credit) : "-"}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                  {data?.trial_balance && (
-                    <tfoot className="bg-slate-900 text-white font-mono-num font-bold">
-                      <tr>
-                        <td colSpan={3} className="p-3 text-right">TOTAL NERACA SALDO</td>
-                        <td className="p-3 text-right">{formatIDR(data.trial_balance.total_debit)}</td>
-                        <td className="p-3 text-right">{formatIDR(data.trial_balance.total_credit)}</td>
-                      </tr>
-                    </tfoot>
-                  )}
-                </table>
-              </div>
-            </div>
-          )}
-
-          {tab === "koneksi" && (
-            <div className="space-y-3 bg-white rounded-2xl border border-slate-200 p-6">
-              <h2 className="font-display font-bold text-sm">Base URL Layanan Lain</h2>
-              <p className="text-xs text-slate-500">Isi alamat ngrok CRM, HRM, dan SCM. Berlaku langsung tanpa restart.</p>
-              {[
-                { name: "crm", label: "CRM" },
-                { name: "hrm", label: "HRM" },
-                { name: "scm", label: "SCM" },
-              ].map((svc) => (
-                <div key={svc.name} className="flex flex-wrap items-center gap-2">
-                  <label className="w-20 text-xs font-bold">{svc.label}</label>
-                  <input
-                    value={endpoints[svc.name] || ""}
-                    onChange={(e) => setEndpoints({ ...endpoints, [svc.name]: e.target.value })}
-                    placeholder="https://xxxx.ngrok-free.app"
-                    className="min-w-0 flex-1 rounded-lg border border-slate-300 px-3 py-2 font-mono-num text-xs"
-                  />
-                  <button onClick={() => testEndpoint(svc.name)} className="rounded-lg bg-slate-900 px-3 py-2 text-xs font-bold text-white">Tes</button>
-                </div>
-              ))}
-              <button onClick={saveEndpoints} className="rounded-lg bg-[#E11D2E] px-4 py-2 text-xs font-bold text-white">Simpan URL</button>
-            </div>
-          )}
-
-          {tab === "ar" && (
-            <div className="space-y-6">
-              {/* Aging Buckets */}
-              <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-                {(data?.aging_buckets || []).map((ag: any) => (
-                  <div key={ag.bucket} className="bg-white rounded-xl border border-slate-200 p-3.5">
-                    <div className="text-[11px] font-bold text-slate-500">{ag.bucket}</div>
-                    <div className="font-mono-num text-sm font-extrabold mt-1">{formatIDR(ag.amount)}</div>
+              <div className="rounded-2xl border border-[#E6E9F0] bg-white shadow-[0_1px_2px_rgba(16,24,40,0.04)] xl:col-span-8 overflow-hidden">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E6E9F0] px-5 py-4">
+                  <div>
+                    <h2 className="font-display text-sm font-bold text-slate-900">Neraca Saldo (Trial Balance)</h2>
+                    {data?.trial_balance && (
+                      <p className="mt-0.5 font-mono-num text-xs text-emerald-700 font-semibold">
+                        Total Debit = Kredit = {formatIDR(data.trial_balance.total_debit)}
+                      </p>
+                    )}
                   </div>
-                ))}
-              </div>
-
-              {/* Invoices Ledger */}
-              <div className="bg-white rounded-2xl border border-slate-200 overflow-x-auto">
-                <div className="px-5 py-3.5 border-b border-slate-200 font-display font-bold text-sm">Daftar Invoice Pelanggan (AR) &amp; Verifikasi Virtual Account</div>
-                <table className="w-full text-xs">
-                  <thead className="bg-slate-50 text-slate-500 uppercase">
-                    <tr>
-                      <th className="p-3 text-left">Invoice</th>
-                      <th className="p-3 text-left">Order</th>
-                      <th className="p-3 text-left">Pelanggan</th>
-                      <th className="p-3 text-left">VA</th>
-                      <th className="p-3 text-right">DPP</th>
-                      <th className="p-3 text-right">PPN 11%</th>
-                      <th className="p-3 text-right">Total</th>
-                      <th className="p-3 text-left">Status</th>
-                      <th className="p-3 text-right">Aksi</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(data?.invoices || []).map((inv: any) => (
-                      <tr key={inv.invoice_no} className="border-t border-slate-100">
-                        <td className="p-3 font-mono-num font-bold">{inv.invoice_no}</td>
-                        <td className="p-3 font-mono-num">{inv.order_no}</td>
-                        <td className="p-3">{inv.customer_name}</td>
-                        <td className="p-3 font-mono-num">{inv.virtual_account}</td>
-                        <td className="p-3 text-right font-mono-num">{formatIDR(inv.subtotal)}</td>
-                        <td className="p-3 text-right font-mono-num">{formatIDR(inv.tax_amount)}</td>
-                        <td className="p-3 text-right font-mono-num font-bold">{formatIDR(inv.total)}</td>
-                        <td className="p-3">
-                          <span className={`px-2 py-0.5 rounded-full font-bold ${inv.status === "PAID" ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-700"}`}>
-                            {inv.status}
-                          </span>
-                        </td>
-                        <td className="p-3 text-right">
-                          {inv.status !== "PAID" ? (
-                            <button onClick={() => simulatePay(inv.invoice_no)} className="px-3 py-1.5 rounded-lg bg-[#E11D2E] text-white font-bold cursor-pointer">
-                              Verifikasi Bayar VA
-                            </button>
-                          ) : (
-                            <span className="text-slate-400">Lunas</span>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-
-          {tab === "ap" && (
-            <div className="space-y-6">
-              <div className="bg-white rounded-2xl border border-slate-200 overflow-x-auto">
-                <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
-                  <h2 className="font-display font-bold text-sm">Payroll dari HRM</h2>
-                  <span className="text-xs font-semibold text-slate-500">{pendingPayroll.length} payroll menunggu Finance</span>
-                </div>
-                <table className="w-full text-xs">
-                  <thead className="bg-slate-50 text-slate-500 uppercase">
-                    <tr>
-                      <th className="p-3 text-left">Periode</th>
-                      <th className="p-3 text-left">Jurnal beban</th>
-                      <th className="p-3 text-right">Gaji bruto</th>
-                      <th className="p-3 text-right">Gaji bersih dibayar</th>
-                      <th className="p-3 text-right">Aksi</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {pendingPayroll.map((p: any) => (
-                      <tr key={p.payroll_run_id} className="border-t border-slate-100">
-                        <td className="p-3 font-mono-num font-bold">{p.payroll_run_id}</td>
-                        <td className="p-3 font-mono-num">{p.journal_no}</td>
-                        <td className="p-3 text-right font-mono-num">{formatIDR(p.gross)}</td>
-                        <td className="p-3 text-right font-mono-num font-bold">{formatIDR(p.net_pay)}</td>
-                        <td className="p-3 text-right space-x-2">
-                          <button onClick={() => decidePayroll(p.payroll_run_id, "approve")} className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold cursor-pointer">
-                            Setujui &amp; bayar
-                          </button>
-                          <button onClick={() => decidePayroll(p.payroll_run_id, "reject")} className="px-3 py-1.5 rounded-lg bg-slate-200 text-slate-700 font-bold cursor-pointer">
-                            Tolak
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                    {pendingPayroll.length === 0 && (
-                      <tr><td colSpan={5} className="p-4 text-center text-slate-400">Tidak ada payroll HRM yang menunggu Finance.</td></tr>
-                    )}
-                  </tbody>
-                </table>
-              </div>
-
-              <div className="bg-white rounded-2xl border border-slate-200 overflow-x-auto">
-                <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
-                  <h2 className="font-display font-bold text-sm">Persetujuan PO dari SCM</h2>
-                  <span className="text-xs font-semibold text-slate-500">{pendingPos.length} PO menunggu Finance</span>
-                </div>
-                <table className="w-full text-xs">
-                  <thead className="bg-slate-50 text-slate-500 uppercase">
-                    <tr>
-                      <th className="p-3 text-left">PO</th>
-                      <th className="p-3 text-left">PR</th>
-                      <th className="p-3 text-left">Vendor</th>
-                      <th className="p-3 text-right">Nilai</th>
-                      <th className="p-3 text-left">Rantai persetujuan</th>
-                      <th className="p-3 text-right">Aksi</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {pendingPos.map((po: any) => (
-                      <tr key={po.po_no} className="border-t border-slate-100">
-                        <td className="p-3 font-mono-num font-bold">{po.po_no}</td>
-                        <td className="p-3 font-mono-num">{po.purchase_request_no}</td>
-                        <td className="p-3 font-mono-num">{po.vendor_code}</td>
-                        <td className="p-3 text-right font-mono-num font-bold">{formatIDR(po.total_amount)}</td>
-                        <td className="p-3 font-mono-num text-[10px]">{(po.required_roles || []).join(" → ")}</td>
-                        <td className="p-3 text-right space-x-2">
-                          <button onClick={() => decidePo(po.po_no, "approve")} className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold cursor-pointer">
-                            Setujui
-                          </button>
-                          <button onClick={() => decidePo(po.po_no, "reject")} className="px-3 py-1.5 rounded-lg bg-slate-200 text-slate-700 font-bold cursor-pointer">
-                            Tolak
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                    {pendingPos.length === 0 && (
-                      <tr><td colSpan={6} className="p-4 text-center text-slate-400">Tidak ada PO yang menunggu persetujuan Finance.</td></tr>
-                    )}
-                  </tbody>
-                </table>
-              </div>
-
-              <div className="bg-white rounded-2xl border border-slate-200 overflow-x-auto">
-                <div className="px-5 py-3.5 border-b border-slate-200 font-display font-bold text-sm">Tagihan Vendor (AP) &amp; Three-Way Match (Toleransi 2%)</div>
-              <table className="w-full text-xs">
-                <thead className="bg-slate-50 text-slate-500 uppercase">
-                  <tr>
-                    <th className="p-3 text-left">Bill No.</th>
-                    <th className="p-3 text-left">PO Ref</th>
-                    <th className="p-3 text-left">Vendor</th>
-                    <th className="p-3 text-right">Subtotal</th>
-                    <th className="p-3 text-right">PPN</th>
-                    <th className="p-3 text-right">Total</th>
-                    <th className="p-3 text-left">3-Way Match</th>
-                    <th className="p-3 text-left">Status</th>
-                    <th className="p-3 text-right">Aksi</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(data?.vendor_bills || []).map((b: any) => (
-                    <tr key={b.bill_no} className="border-t border-slate-100">
-                      <td className="p-3 font-mono-num font-bold">{b.bill_no}</td>
-                      <td className="p-3 font-mono-num">{b.po_no}</td>
-                      <td className="p-3 font-mono-num">{b.vendor_code}</td>
-                      <td className="p-3 text-right font-mono-num">{formatIDR(b.subtotal)}</td>
-                      <td className="p-3 text-right font-mono-num">{formatIDR(b.tax_amount)}</td>
-                      <td className="p-3 text-right font-mono-num font-bold">{formatIDR(b.total)}</td>
-                      <td className="p-3"><span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-bold">{b.match_status}</span></td>
-                      <td className="p-3 font-bold">{b.status}</td>
-                      <td className="p-3 text-right">
-                        {b.status !== "PAID" ? (
-                          <button onClick={() => payVendorBill(b.bill_no)} className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-[#E11D2E] text-white font-bold cursor-pointer">
-                            Bayar Vendor (AP-PAY)
-                          </button>
-                        ) : (
-                          <span className="text-slate-400">Terbayar</span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              </div>
-            </div>
-          )}
-
-          {tab === "gl" && (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              {/* Expandable Journal Entries Drill-Down */}
-              <div className="lg:col-span-8 bg-white rounded-2xl border border-slate-200 overflow-hidden">
-                <div className="px-5 py-3.5 border-b border-slate-200 font-display font-bold text-sm">
-                  Buku Besar &amp; Jurnal Otomatis (Klik baris untuk drill-down Debit/Kredit)
-                </div>
-                <div className="divide-y divide-slate-100">
-                  {(data?.journals || []).map((j: any) => {
-                    const isOpen = expandedJe === j.journal_no;
-                    return (
-                      <div key={j.journal_no} className="p-4">
-                        <button
-                          onClick={() => setExpandedJe(isOpen ? null : j.journal_no)}
-                          className="w-full text-left flex items-center justify-between gap-3 cursor-pointer"
-                        >
-                          <div>
-                            <div className="font-mono-num text-xs font-bold">
-                              {j.journal_no} · <span className="text-[#E11D2E]">{j.rule_code}</span> ·{" "}
-                              <span className="text-slate-400">Sumber: {j.source_type} ({j.source_id})</span>
-                            </div>
-                            <div className="text-xs text-slate-600 mt-0.5">{j.description}</div>
-                          </div>
-                          <span className="text-xs font-mono-num font-bold text-emerald-700">{j.status} {isOpen ? "▲" : "▼"}</span>
-                        </button>
-
-                        {isOpen && (
-                          <table className="w-full text-xs mt-3 bg-slate-50 rounded-lg overflow-hidden">
-                            <thead className="text-slate-500">
-                              <tr>
-                                <th className="p-2 text-left">Akun</th>
-                                <th className="p-2 text-right">Debit</th>
-                                <th className="p-2 text-right">Kredit</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {(j.lines || []).map((ln: any, idx: number) => (
-                                <tr key={idx} className="border-t border-slate-200/60">
-                                  <td className="p-2"><span className="font-mono-num font-bold">{ln.account_code}</span> {ln.account_name}</td>
-                                  <td className="p-2 text-right font-mono-num">{ln.debit ? formatIDR(ln.debit) : "-"}</td>
-                                  <td className="p-2 text-right font-mono-num">{ln.credit ? formatIDR(ln.credit) : "-"}</td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Fiscal Period Locks */}
-              <div className="lg:col-span-4 bg-white rounded-2xl border border-slate-200 p-5 h-fit space-y-3">
-                <h2 className="font-display font-bold text-sm">Kontrol Periode Fiskal</h2>
-                <p className="text-xs text-slate-500">Periode LOCKED otomatis menolak posting jurnal baru (NFR-07 &amp; TC-14).</p>
-                {(data?.fiscal_periods || []).map((fp: any) => (
-                  <div key={fp.period_code} className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-xs">
-                    <div>
-                      <span className="font-mono-num font-bold">{fp.period_code}</span>
-                      <span className={`ml-2 px-2 py-0.5 rounded font-bold text-[10px] ${fp.status === "LOCKED" ? "bg-red-100 text-red-700" : "bg-emerald-100 text-emerald-700"}`}>
-                        {fp.status}
-                      </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative">
+                      <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                      <input
+                        value={tbSearch}
+                        onChange={(e) => setTbSearch(e.target.value)}
+                        placeholder="Cari kode atau akun..."
+                        className="h-9 w-48 rounded-xl border border-[#E6E9F0] bg-[#F7F8FB] pl-8 pr-3 text-xs outline-none transition focus:border-[#E11D2E] focus:bg-white"
+                      />
                     </div>
-                    <button onClick={() => togglePeriod(fp.period_code)} className="px-2.5 py-1 rounded border border-slate-300 font-bold cursor-pointer">
-                      {fp.status === "LOCKED" ? "Buka" : "Kunci"}
+                    <select
+                      value={tbFilter}
+                      onChange={(e) => setTbFilter(e.target.value)}
+                      className="h-9 rounded-xl border border-[#E6E9F0] bg-white px-3 text-xs font-semibold text-slate-700 outline-none focus:border-[#E11D2E]"
+                    >
+                      <option value="ALL">Semua Tipe</option>
+                      <option value="ASSET">Aset</option>
+                      <option value="LIABILITY">Liabilitas</option>
+                      <option value="EQUITY">Ekuitas</option>
+                      <option value="REVENUE">Pendapatan</option>
+                      <option value="EXPENSE">Beban</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={exportTrialBalanceCsv}
+                      className="h-9 rounded-xl border border-[#E6E9F0] bg-white px-3 text-xs font-semibold text-slate-700 transition hover:bg-[#F7F8FB] cursor-pointer"
+                    >
+                      Ekspor CSV
                     </button>
                   </div>
-                ))}
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="bg-[#F7F8FB] text-[#5B6476]">
+                      <tr className="border-b border-[#E6E9F0]">
+                        <th className="px-4 py-3 text-left font-semibold">Kode</th>
+                        <th className="px-4 py-3 text-left font-semibold">Nama Akun</th>
+                        <th className="px-4 py-3 text-left font-semibold">Tipe</th>
+                        <th className="px-4 py-3 text-right font-semibold">Debit</th>
+                        <th className="px-4 py-3 text-right font-semibold">Kredit</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#E6E9F0]">
+                      {filteredTrialBalance.map((a: any) => (
+                        <tr key={a.account_code} className="transition hover:bg-[#F7F8FB]">
+                          <td className="px-4 py-3 font-mono-num font-bold text-slate-900">{a.account_code}</td>
+                          <td className="px-4 py-3 font-medium text-slate-800">{a.account_name}</td>
+                          <td className="px-4 py-3">
+                            <StatusPill status={a.account_type} />
+                          </td>
+                          <td className="px-4 py-3 text-right font-mono-num text-slate-800">
+                            {a.debit ? formatIDR(a.debit) : <span className="text-slate-300">—</span>}
+                          </td>
+                          <td className="px-4 py-3 text-right font-mono-num text-slate-800">
+                            {a.credit ? formatIDR(a.credit) : <span className="text-slate-300">—</span>}
+                          </td>
+                        </tr>
+                      ))}
+                      {filteredTrialBalance.length === 0 && (
+                        <tr>
+                          <td colSpan={5} className="px-4 py-8 text-center text-[#8790A2]">
+                            Tidak ada akun yang cocok dengan filter.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                    {data?.trial_balance && (
+                      <tfoot className="bg-[#0F172A] font-mono-num font-bold text-white">
+                        <tr>
+                          <td colSpan={3} className="px-4 py-3.5 text-right text-[11px] uppercase tracking-wider text-slate-300">
+                            Total Neraca Saldo
+                          </td>
+                          <td className="px-4 py-3.5 text-right">{formatIDR(data.trial_balance.total_debit)}</td>
+                          <td className="px-4 py-3.5 text-right">{formatIDR(data.trial_balance.total_credit)}</td>
+                        </tr>
+                      </tfoot>
+                    )}
+                  </table>
+                </div>
               </div>
             </div>
           )}
 
-          {tab === "budget" && (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-6 space-y-4">
-                <h2 className="font-display font-bold text-sm">Serapan Anggaran per Cost Center (2026)</h2>
-                {(data?.budgets || []).map((b: any) => {
-                  const used = b.committed_amount + b.realized_amount;
-                  const pct = Math.min(100, Math.round((used / Math.max(1, b.allocated_amount)) * 100));
+          {/* TAB: AR */}
+          {tab === "ar" && (
+            <div className="animate-fade-in space-y-6">
+              {/* Aging Buckets */}
+              <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+                {(data?.aging_buckets || []).map((ag: any) => {
+                  const share = agingTotal > 0 ? Math.round(((ag.amount || 0) / agingTotal) * 100) : 0;
                   return (
-                    <div key={b.cost_center_code} className="space-y-1.5 text-xs">
-                      <div className="flex justify-between font-bold">
-                        <span className="font-mono-num">{b.cost_center_code}</span>
-                        <span className="font-mono-num">{formatIDR(used)} / {formatIDR(b.allocated_amount)} ({pct}%)</span>
+                    <div
+                      key={ag.bucket}
+                      className="rounded-2xl border border-[#E6E9F0] bg-white p-4 shadow-[0_1px_2px_rgba(16,24,40,0.04)]"
+                    >
+                      <div className="flex items-center justify-between text-[11px] font-semibold text-[#5B6476]">
+                        <span>{ag.bucket}</span>
+                        <span className="font-mono-num text-[#8790A2]">{share}%</span>
                       </div>
-                      <div className="h-2.5 rounded-full bg-slate-100 overflow-hidden">
-                        <div className="h-full bg-[#E11D2E]" style={{ width: `${pct}%` }} />
+                      <div className="mt-2 font-mono-num text-base font-extrabold text-slate-900">
+                        {formatIDR(ag.amount)}
+                      </div>
+                      <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+                        <div className="h-full rounded-full bg-[#E11D2E]" style={{ width: `${share}%` }} />
                       </div>
                     </div>
                   );
                 })}
               </div>
 
-              <div className="lg:col-span-5 bg-white rounded-2xl border border-slate-200 p-6 space-y-4 h-fit">
-                <h2 className="font-display font-bold text-sm">Simulator API Cek Anggaran (Dipakai SCM &amp; HRM)</h2>
-                <form onSubmit={checkBudgetSim} className="space-y-3">
-                  <select value={simCC} onChange={(e) => setSimCC(e.target.value)} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs">
-                    <option value="CC-SCM">CC-SCM (Pengadaan Barang)</option>
-                    <option value="CC-OPS">CC-OPS (Operasional &amp; Teknisi)</option>
-                    <option value="CC-SALES">CC-SALES (Komisi &amp; Marketing)</option>
-                    <option value="CC-HR">CC-HR (Rekrutmen &amp; SDM)</option>
-                  </select>
-                  <input type="number" value={simAmount} onChange={(e) => setSimAmount(Number(e.target.value))} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono-num" />
-                  <button type="submit" className="w-full py-2.5 rounded-lg bg-slate-900 hover:bg-[#E11D2E] text-white text-xs font-bold cursor-pointer">
-                    Uji POST /api/v1/budgets/check
+              {/* Invoices Ledger */}
+              <div className="rounded-2xl border border-[#E6E9F0] bg-white shadow-[0_1px_2px_rgba(16,24,40,0.04)] overflow-hidden">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E6E9F0] px-5 py-4">
+                  <div>
+                    <h2 className="font-display text-sm font-bold text-slate-900">
+                      Daftar Invoice Pelanggan (AR) &amp; Virtual Account
+                    </h2>
+                    <p className="text-xs text-[#8790A2]">
+                      Verifikasi pembayaran VA otomatis memposting jurnal AR-PAY dan komisi referral.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative">
+                      <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                      <input
+                        value={arSearch}
+                        onChange={(e) => setArSearch(e.target.value)}
+                        placeholder="Cari invoice, order, VA..."
+                        className="h-9 w-52 rounded-xl border border-[#E6E9F0] bg-[#F7F8FB] pl-8 pr-3 text-xs outline-none transition focus:border-[#E11D2E] focus:bg-white"
+                      />
+                    </div>
+                    <div className="inline-flex rounded-xl border border-[#E6E9F0] bg-[#F7F8FB] p-0.5 text-xs font-semibold">
+                      {[
+                        { id: "ALL", label: "Semua" },
+                        { id: "UNPAID", label: "Belum Bayar" },
+                        { id: "PAID", label: "Lunas" },
+                      ].map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => setArFilter(f.id)}
+                          className={`rounded-lg px-3 py-1.5 transition cursor-pointer ${
+                            arFilter === f.id ? "bg-white text-slate-900 shadow-xs" : "text-[#5B6476] hover:text-slate-900"
+                          }`}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="bg-[#F7F8FB] text-[#5B6476]">
+                      <tr className="border-b border-[#E6E9F0]">
+                        <th className="px-4 py-3 text-left font-semibold">Invoice</th>
+                        <th className="px-4 py-3 text-left font-semibold">Order</th>
+                        <th className="px-4 py-3 text-left font-semibold">Pelanggan</th>
+                        <th className="px-4 py-3 text-left font-semibold">Virtual Account</th>
+                        <th className="px-4 py-3 text-right font-semibold">Total</th>
+                        <th className="px-4 py-3 text-right font-semibold">Terbayar</th>
+                        <th className="px-4 py-3 text-left font-semibold">Status</th>
+                        <th className="px-4 py-3 text-right font-semibold">Aksi (AR)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#E6E9F0]">
+                      {filteredInvoices.map((inv: any) => {
+                        const paid = Number(inv.paid_amount || 0);
+                        const remaining = Math.max(0, Number(inv.total || 0) - paid);
+                        return (
+                          <tr key={inv.invoice_no} className="transition hover:bg-[#F7F8FB]">
+                            <td className="px-4 py-3 font-mono-num font-bold text-slate-900">{inv.invoice_no}</td>
+                            <td className="px-4 py-3 font-mono-num text-slate-600">{inv.order_no}</td>
+                            <td className="px-4 py-3 font-medium text-slate-800">{inv.customer_name}</td>
+                            <td className="px-4 py-3 font-mono-num text-slate-600">{inv.virtual_account}</td>
+                            <td className="px-4 py-3 text-right font-mono-num font-bold text-slate-900">
+                              {formatIDR(inv.total)}
+                              <div className="text-[10px] font-normal text-[#8790A2]">
+                                DPP {formatIDR(inv.subtotal)} + PPN {formatIDR(inv.tax_amount)}
+                              </div>
+                            </td>
+                            <td className="px-4 py-3 text-right font-mono-num">
+                              <div className="font-semibold text-emerald-700">{formatIDR(paid)}</div>
+                              {remaining > 0 && (
+                                <div className="text-[10px] text-amber-700">Sisa {formatIDR(remaining)}</div>
+                              )}
+                            </td>
+                            <td className="px-4 py-3">
+                              <StatusPill status={inv.status} />
+                            </td>
+                            <td className="px-4 py-3 text-right">
+                              {inv.status === "PAID" ? (
+                                <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
+                                  <IconCheck className="h-3.5 w-3.5" /> Terverifikasi
+                                </span>
+                              ) : !canManageAr ? (
+                                <span className="text-[11px] text-[#8790A2]">Khusus AR / Manajer</span>
+                              ) : inv.status === "DRAFT" ? (
+                                <button
+                                  type="button"
+                                  disabled={busyKey === `send-${inv.invoice_no}`}
+                                  onClick={() => sendInvoice(inv.invoice_no)}
+                                  className="rounded-xl bg-[#0F172A] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                                >
+                                  {busyKey === `send-${inv.invoice_no}` ? "Mengirim..." : "Kirim Invoice"}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={busyKey === `inv-${inv.invoice_no}`}
+                                  onClick={() => setConfirmingInvoice(inv)}
+                                  className="rounded-xl bg-[#E11D2E] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#BE123C] disabled:opacity-50 cursor-pointer"
+                                >
+                                  Konfirmasi Bayar
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      {filteredInvoices.length === 0 && (
+                        <tr>
+                          <td colSpan={8} className="px-4 py-8 text-center text-[#8790A2]">
+                            Tidak ada invoice yang cocok.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* TAB: AP, PAYROLL & PO */}
+          {tab === "ap" && (
+            <div className="animate-fade-in space-y-6">
+              {/* Payroll from HRM */}
+              <div className="rounded-2xl border border-[#E6E9F0] bg-white shadow-[0_1px_2px_rgba(16,24,40,0.04)] overflow-hidden">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E6E9F0] px-5 py-4">
+                  <div>
+                    <h2 className="font-display text-sm font-bold text-slate-900">Persetujuan Payroll dari HRM</h2>
+                    <p className="text-xs text-[#8790A2]">Setujui untuk mencairkan gaji &amp; menerbitkan slip gaji di HRM, atau tolak untuk revisi.</p>
+                  </div>
+                  <StatusPill
+                    status={pendingPayroll.length > 0 ? "PENDING" : "APPROVED"}
+                    customLabel={`${pendingPayroll.length} Menunggu`}
+                  />
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="bg-[#F7F8FB] text-[#5B6476]">
+                      <tr className="border-b border-[#E6E9F0]">
+                        <th className="px-4 py-3 text-left font-semibold">Periode</th>
+                        <th className="px-4 py-3 text-left font-semibold">Jurnal Beban</th>
+                        <th className="px-4 py-3 text-right font-semibold">Gaji Bruto</th>
+                        <th className="px-4 py-3 text-right font-semibold">Gaji Bersih Dibayar</th>
+                        <th className="px-4 py-3 text-right font-semibold">Aksi</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#E6E9F0]">
+                      {pendingPayroll.map((p: any) => (
+                        <tr key={p.payroll_run_id} className="transition hover:bg-[#F7F8FB]">
+                          <td className="px-4 py-3 font-mono-num font-bold text-slate-900">{p.payroll_run_id}</td>
+                          <td className="px-4 py-3 font-mono-num text-slate-600">{p.journal_no}</td>
+                          <td className="px-4 py-3 text-right font-mono-num">{formatIDR(p.gross)}</td>
+                          <td className="px-4 py-3 text-right font-mono-num font-bold text-slate-900">{formatIDR(p.net_pay)}</td>
+                          <td className="px-4 py-3 text-right">
+                            {canApprovePoAndPayroll ? (
+                              <div className="inline-flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={busyKey === `pay-${p.payroll_run_id}`}
+                                  onClick={() => decidePayroll(p.payroll_run_id, "approve")}
+                                  className="rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                                >
+                                  Setujui &amp; Bayar
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busyKey === `pay-${p.payroll_run_id}`}
+                                  onClick={() => setRejectingRunId(p.payroll_run_id)}
+                                  className="rounded-xl border border-[#E6E9F0] bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 cursor-pointer"
+                                >
+                                  Tolak
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-[11px] text-[#8790A2]">Khusus Manajer / Direktur</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                      {pendingPayroll.length === 0 && (
+                        <tr>
+                          <td colSpan={5} className="px-4 py-8 text-center text-[#8790A2]">
+                            Tidak ada payroll HRM yang menunggu otorisasi Finance.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Pending PO from SCM */}
+              <div className="rounded-2xl border border-[#E6E9F0] bg-white shadow-[0_1px_2px_rgba(16,24,40,0.04)] overflow-hidden">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E6E9F0] px-5 py-4">
+                  <div>
+                    <h2 className="font-display text-sm font-bold text-slate-900">Persetujuan Purchase Order (SCM)</h2>
+                    <p className="text-xs text-[#8790A2]">Otorisasi pengadaan barang &amp; perangkat ONT dari divisi SCM.</p>
+                  </div>
+                  <StatusPill
+                    status={pendingPos.length > 0 ? "PENDING" : "APPROVED"}
+                    customLabel={`${pendingPos.length} PO Menunggu`}
+                  />
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="bg-[#F7F8FB] text-[#5B6476]">
+                      <tr className="border-b border-[#E6E9F0]">
+                        <th className="px-4 py-3 text-left font-semibold">No. PO</th>
+                        <th className="px-4 py-3 text-left font-semibold">No. PR</th>
+                        <th className="px-4 py-3 text-left font-semibold">Vendor</th>
+                        <th className="px-4 py-3 text-right font-semibold">Nilai PO</th>
+                        <th className="px-4 py-3 text-left font-semibold">Rantai Persetujuan</th>
+                        <th className="px-4 py-3 text-right font-semibold">Aksi</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#E6E9F0]">
+                      {pendingPos.map((po: any) => (
+                        <tr key={po.po_no} className="transition hover:bg-[#F7F8FB]">
+                          <td className="px-4 py-3 font-mono-num font-bold text-slate-900">{po.po_no}</td>
+                          <td className="px-4 py-3 font-mono-num text-slate-600">{po.purchase_request_no}</td>
+                          <td className="px-4 py-3 font-mono-num text-slate-700">{po.vendor_code}</td>
+                          <td className="px-4 py-3 text-right font-mono-num font-bold text-slate-900">{formatIDR(po.total_amount)}</td>
+                          <td className="px-4 py-3">
+                            <div className="flex flex-wrap items-center gap-1">
+                              {(po.required_roles || []).map((role: string, idx: number) => (
+                                <span
+                                  key={`${po.po_no}-${role}-${idx}`}
+                                  className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 font-mono-num text-[10px] font-semibold text-slate-700"
+                                >
+                                  {role}
+                                </span>
+                              ))}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <div className="inline-flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={busyKey === `po-${po.po_no}`}
+                                onClick={() => decidePo(po.po_no, "approve")}
+                                className="rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                              >
+                                Setujui
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyKey === `po-${po.po_no}`}
+                                onClick={() => decidePo(po.po_no, "reject")}
+                                className="rounded-xl border border-[#E6E9F0] bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 cursor-pointer"
+                              >
+                                Tolak
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                      {pendingPos.length === 0 && (
+                        <tr>
+                          <td colSpan={6} className="px-4 py-8 text-center text-[#8790A2]">
+                            Tidak ada PO yang menunggu persetujuan Finance.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Vendor Bills */}
+              <div className="rounded-2xl border border-[#E6E9F0] bg-white shadow-[0_1px_2px_rgba(16,24,40,0.04)] overflow-hidden">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E6E9F0] px-5 py-4">
+                  <div>
+                    <h2 className="font-display text-sm font-bold text-slate-900">
+                      Tagihan Vendor (AP) &amp; Three-Way Match
+                    </h2>
+                    <p className="text-xs text-[#8790A2]">Toleransi selisih otomatis 2% antara PO, Goods Receipt, dan Tagihan.</p>
+                  </div>
+                  <div className="relative">
+                    <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                    <input
+                      value={apSearch}
+                      onChange={(e) => setApSearch(e.target.value)}
+                      placeholder="Cari bill, PO, vendor..."
+                      className="h-9 w-52 rounded-xl border border-[#E6E9F0] bg-[#F7F8FB] pl-8 pr-3 text-xs outline-none transition focus:border-[#E11D2E] focus:bg-white"
+                    />
+                  </div>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="bg-[#F7F8FB] text-[#5B6476]">
+                      <tr className="border-b border-[#E6E9F0]">
+                        <th className="px-4 py-3 text-left font-semibold">Bill No.</th>
+                        <th className="px-4 py-3 text-left font-semibold">PO Ref</th>
+                        <th className="px-4 py-3 text-left font-semibold">Vendor</th>
+                        <th className="px-4 py-3 text-right font-semibold">Subtotal</th>
+                        <th className="px-4 py-3 text-right font-semibold">PPN</th>
+                        <th className="px-4 py-3 text-right font-semibold">Total</th>
+                        <th className="px-4 py-3 text-left font-semibold">3-Way Match</th>
+                        <th className="px-4 py-3 text-left font-semibold">Status</th>
+                        <th className="px-4 py-3 text-right font-semibold">Aksi</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#E6E9F0]">
+                      {filteredVendorBills.map((b: any) => (
+                        <tr key={b.bill_no} className="transition hover:bg-[#F7F8FB]">
+                          <td className="px-4 py-3 font-mono-num font-bold text-slate-900">{b.bill_no}</td>
+                          <td className="px-4 py-3 font-mono-num text-slate-600">{b.po_no}</td>
+                          <td className="px-4 py-3 font-mono-num text-slate-700">{b.vendor_code}</td>
+                          <td className="px-4 py-3 text-right font-mono-num">{formatIDR(b.subtotal)}</td>
+                          <td className="px-4 py-3 text-right font-mono-num text-slate-600">{formatIDR(b.tax_amount)}</td>
+                          <td className="px-4 py-3 text-right font-mono-num font-bold text-slate-900">{formatIDR(b.total)}</td>
+                          <td className="px-4 py-3">
+                            <StatusPill status={b.match_status} />
+                          </td>
+                          <td className="px-4 py-3">
+                            <StatusPill status={b.status} />
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            {b.status === "PAID" ? (
+                              <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
+                                <IconCheck className="h-3.5 w-3.5" /> Terbayar
+                              </span>
+                            ) : !canManageAp ? (
+                              <span className="text-[11px] text-[#8790A2]">Khusus AP / Manajer</span>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={busyKey === `bill-${b.bill_no}`}
+                                onClick={() => payVendorBill(b.bill_no)}
+                                className="rounded-xl bg-[#0F172A] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[#E11D2E] disabled:opacity-50 cursor-pointer"
+                              >
+                                {busyKey === `bill-${b.bill_no}` ? "Membayar..." : "Bayar Vendor"}
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                      {filteredVendorBills.length === 0 && (
+                        <tr>
+                          <td colSpan={9} className="px-4 py-8 text-center text-[#8790A2]">
+                            Belum ada tagihan vendor yang cocok.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* TAB: GL & PERIODS */}
+          {tab === "gl" && (
+            <div className="animate-fade-in grid grid-cols-1 gap-6 xl:grid-cols-12">
+              <div className="rounded-2xl border border-[#E6E9F0] bg-white shadow-[0_1px_2px_rgba(16,24,40,0.04)] xl:col-span-8 overflow-hidden">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E6E9F0] px-5 py-4">
+                  <div>
+                    <h2 className="font-display text-sm font-bold text-slate-900">Buku Besar &amp; Jurnal Otomatis</h2>
+                    <p className="text-xs text-[#8790A2]">Klik baris jurnal untuk melihat rincian Debit / Kredit.</p>
+                  </div>
+                  <div className="relative">
+                    <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                    <input
+                      value={glSearch}
+                      onChange={(e) => setGlSearch(e.target.value)}
+                      placeholder="Cari jurnal, rule, sumber..."
+                      className="h-9 w-56 rounded-xl border border-[#E6E9F0] bg-[#F7F8FB] pl-8 pr-3 text-xs outline-none transition focus:border-[#E11D2E] focus:bg-white"
+                    />
+                  </div>
+                </div>
+
+                <div className="divide-y divide-[#E6E9F0]">
+                  {filteredJournals.map((j: any) => {
+                    const isOpen = expandedJe === j.journal_no;
+                    const totD = (j.lines || []).reduce((s: number, l: any) => s + (l.debit || 0), 0);
+                    const totC = (j.lines || []).reduce((s: number, l: any) => s + (l.credit || 0), 0);
+                    return (
+                      <div key={j.journal_no} className="p-4 transition hover:bg-[#F7F8FB]/60">
+                        <button
+                          type="button"
+                          onClick={() => setExpandedJe(isOpen ? null : j.journal_no)}
+                          className="flex w-full items-center justify-between gap-3 text-left cursor-pointer"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-mono-num text-xs font-bold text-slate-900">{j.journal_no}</span>
+                              <span className="rounded-md bg-rose-50 px-2 py-0.5 font-mono-num text-[10px] font-bold text-[#E11D2E]">
+                                {j.rule_code}
+                              </span>
+                              <span className="font-mono-num text-[11px] text-[#8790A2]">
+                                {j.source_type} ({j.source_id})
+                              </span>
+                            </div>
+                            <div className="mt-1 text-xs text-[#5B6476]">{j.description}</div>
+                          </div>
+                          <div className="flex items-center gap-2.5 shrink-0">
+                            <StatusPill status={j.status} />
+                            <IconChevronDown
+                              className={`h-4 w-4 text-slate-400 transition-transform ${isOpen ? "rotate-180" : ""}`}
+                            />
+                          </div>
+                        </button>
+
+                        {isOpen && (
+                          <div className="mt-3 overflow-hidden rounded-xl border border-[#E6E9F0] bg-[#F7F8FB]">
+                            <table className="w-full text-xs">
+                              <thead className="border-b border-[#E6E9F0] text-[#5B6476]">
+                                <tr>
+                                  <th className="px-3.5 py-2 text-left font-semibold">Akun</th>
+                                  <th className="px-3.5 py-2 text-right font-semibold">Debit</th>
+                                  <th className="px-3.5 py-2 text-right font-semibold">Kredit</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-[#E6E9F0] bg-white">
+                                {(j.lines || []).map((ln: any, idx: number) => (
+                                  <tr key={idx}>
+                                    <td className="px-3.5 py-2">
+                                      <span className="font-mono-num font-bold text-slate-900">{ln.account_code}</span>{" "}
+                                      <span className="text-slate-700">{ln.account_name}</span>
+                                    </td>
+                                    <td className="px-3.5 py-2 text-right font-mono-num">
+                                      {ln.debit ? formatIDR(ln.debit) : <span className="text-slate-300">—</span>}
+                                    </td>
+                                    <td className="px-3.5 py-2 text-right font-mono-num">
+                                      {ln.credit ? formatIDR(ln.credit) : <span className="text-slate-300">—</span>}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                              <tfoot className="border-t border-[#E6E9F0] bg-[#F7F8FB] font-mono-num font-bold text-slate-900">
+                                <tr>
+                                  <td className="px-3.5 py-2 text-right text-[11px] text-[#5B6476]">Total</td>
+                                  <td className="px-3.5 py-2 text-right">{formatIDR(totD)}</td>
+                                  <td className="px-3.5 py-2 text-right">{formatIDR(totC)}</td>
+                                </tr>
+                              </tfoot>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {filteredJournals.length === 0 && (
+                    <div className="px-5 py-10 text-center text-xs text-[#8790A2]">
+                      Tidak ada jurnal yang cocok dengan pencarian.
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Fiscal Period Locks */}
+              <div className="rounded-2xl border border-[#E6E9F0] bg-white p-5 shadow-[0_1px_2px_rgba(16,24,40,0.04)] xl:col-span-4 h-fit space-y-4">
+                <div>
+                  <h2 className="font-display text-sm font-bold text-slate-900">Kontrol Periode Fiskal</h2>
+                  <p className="mt-0.5 text-xs text-[#8790A2]">
+                    Periode terkunci (LOCKED) menolak posting jurnal baru untuk menjaga integritas tutup buku.
+                  </p>
+                </div>
+                <div className="space-y-2.5">
+                  {(data?.fiscal_periods || []).map((fp: any) => {
+                    const locked = fp.status === "LOCKED";
+                    return (
+                      <div
+                        key={fp.period_code}
+                        className="flex items-center justify-between rounded-xl border border-[#E6E9F0] bg-[#F7F8FB] px-3.5 py-3 text-xs"
+                      >
+                        <div className="flex items-center gap-2.5">
+                          <span
+                            className={`grid h-8 w-8 place-items-center rounded-lg ${
+                              locked ? "bg-rose-50 text-rose-600" : "bg-emerald-50 text-emerald-600"
+                            }`}
+                          >
+                            {locked ? <IconLock /> : <IconUnlock />}
+                          </span>
+                          <div>
+                            <div className="font-mono-num font-bold text-slate-900">{fp.period_code}</div>
+                            <div className="mt-0.5">
+                              <StatusPill status={fp.status} />
+                            </div>
+                          </div>
+                        </div>
+                        {canManagePeriods ? (
+                          <button
+                            type="button"
+                            disabled={busyKey === `fp-${fp.period_code}`}
+                            onClick={() => togglePeriod(fp.period_code)}
+                            className="rounded-xl border border-[#D5DBE6] bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                          >
+                            {locked ? "Buka" : "Kunci"}
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-[#8790A2]">Read-only</span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* TAB: BUDGET */}
+          {tab === "budget" && (
+            <div className="animate-fade-in grid grid-cols-1 gap-6 xl:grid-cols-12">
+              <div className="rounded-2xl border border-[#E6E9F0] bg-white p-6 shadow-[0_1px_2px_rgba(16,24,40,0.04)] xl:col-span-7 space-y-5">
+                <div>
+                  <h2 className="font-display text-sm font-bold text-slate-900">
+                    Serapan Anggaran per Cost Center (2026)
+                  </h2>
+                  <p className="text-xs text-[#8790A2]">Komitmen PO + Realisasi aktual terhadap pagu tahunan.</p>
+                </div>
+
+                <div className="space-y-4">
+                  {(data?.budgets || []).map((b: any) => {
+                    const used = (b.committed_amount || 0) + (b.realized_amount || 0);
+                    const remaining = Math.max(0, (b.allocated_amount || 0) - used);
+                    const pct = Math.min(100, Math.round((used / Math.max(1, b.allocated_amount)) * 100));
+                    const barColor = pct >= 90 ? "bg-rose-500" : pct >= 70 ? "bg-amber-500" : "bg-emerald-500";
+                    return (
+                      <div key={b.cost_center_code} className="rounded-xl border border-[#E6E9F0] bg-[#F7F8FB] p-4 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="font-mono-num font-bold text-slate-900">{b.cost_center_code}</span>
+                          <span className="font-mono-num font-bold text-slate-800">
+                            {formatIDR(used)} <span className="font-normal text-[#8790A2]">/ {formatIDR(b.allocated_amount)}</span> ({pct}%)
+                          </span>
+                        </div>
+                        <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-200/80">
+                          <div className={`h-full rounded-full transition-all ${barColor}`} style={{ width: `${pct}%` }} />
+                        </div>
+                        <div className="flex flex-wrap justify-between gap-2 text-[11px] text-[#5B6476] font-mono-num">
+                          <span>Committed: {formatIDR(b.committed_amount || 0)}</span>
+                          <span>Realized: {formatIDR(b.realized_amount || 0)}</span>
+                          <span className="font-semibold text-slate-800">Sisa: {formatIDR(remaining)}</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-[#E6E9F0] bg-white p-6 shadow-[0_1px_2px_rgba(16,24,40,0.04)] xl:col-span-5 h-fit space-y-4">
+                <div>
+                  <h2 className="font-display text-sm font-bold text-slate-900">
+                    Simulator API Cek Anggaran
+                  </h2>
+                  <p className="text-xs text-[#8790A2]">
+                    Menguji endpoint <code className="font-mono-num">POST /api/v1/budgets/check</code> yang dipakai SCM &amp; HRM.
+                  </p>
+                </div>
+
+                <form onSubmit={checkBudgetSim} className="space-y-3.5">
+                  <div>
+                    <label className="mb-1.5 block text-xs font-semibold text-slate-700">Cost Center</label>
+                    <select
+                      value={simCC}
+                      onChange={(e) => setSimCC(e.target.value)}
+                      className="w-full rounded-xl border border-[#D5DBE6] bg-[#F7F8FB] px-3.5 py-2.5 text-xs font-medium text-slate-900 outline-none focus:border-[#E11D2E] focus:bg-white"
+                    >
+                      <option value="CC-SCM">CC-SCM (Pengadaan Barang)</option>
+                      <option value="CC-OPS">CC-OPS (Operasional &amp; Teknisi)</option>
+                      <option value="CC-SALES">CC-SALES (Komisi &amp; Marketing)</option>
+                      <option value="CC-HR">CC-HR (Rekrutmen &amp; SDM)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="mb-1.5 block text-xs font-semibold text-slate-700">Nominal Pengajuan (IDR)</label>
+                    <input
+                      type="number"
+                      value={simAmount}
+                      onChange={(e) => setSimAmount(Number(e.target.value))}
+                      className="w-full rounded-xl border border-[#D5DBE6] bg-[#F7F8FB] px-3.5 py-2.5 font-mono-num text-xs font-semibold text-slate-900 outline-none focus:border-[#E11D2E] focus:bg-white"
+                    />
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {[5000000, 15000000, 50000000, 150000000].map((amt) => (
+                        <button
+                          key={amt}
+                          type="button"
+                          onClick={() => setSimAmount(amt)}
+                          className="rounded-lg border border-[#E6E9F0] bg-[#F7F8FB] px-2.5 py-1 font-mono-num text-[11px] font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer"
+                        >
+                          {formatIDR(amt)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={busyKey === "sim-budget"}
+                    className="w-full rounded-xl bg-[#0F172A] py-2.5 text-xs font-bold text-white transition hover:bg-[#E11D2E] disabled:opacity-50 cursor-pointer"
+                  >
+                    {busyKey === "sim-budget" ? "Menguji..." : "Uji Ketersediaan Anggaran"}
                   </button>
                 </form>
+
                 {simResult && (
-                  <div className={`p-3 rounded-xl text-xs font-mono-num ${simResult.approved ? "bg-emerald-50 text-emerald-800" : "bg-red-50 text-red-800"}`}>
-                    approved: <strong>{String(simResult.approved)}</strong> · Sisa: {formatIDR(simResult.remaining)}
+                  <div
+                    className={`rounded-xl border p-4 text-xs ${
+                      simResult.approved
+                        ? "border-emerald-200 bg-emerald-50/70 text-emerald-900"
+                        : "border-rose-200 bg-rose-50/70 text-rose-900"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between font-bold">
+                      <span>Status Pagu</span>
+                      <StatusPill status={simResult.approved ? "APPROVED" : "REJECTED"} />
+                    </div>
+                    <div className="mt-2 font-mono-num text-xs">
+                      Sisa anggaran setelah pengajuan: <strong>{formatIDR(simResult.remaining)}</strong>
+                    </div>
                   </div>
                 )}
               </div>
             </div>
           )}
+
+          {/* TAB: KONEKSI LAYANAN */}
+          {tab === "koneksi" && (
+            <div className="animate-fade-in max-w-3xl rounded-2xl border border-[#E6E9F0] bg-white p-6 shadow-[0_1px_2px_rgba(16,24,40,0.04)] space-y-5">
+              <div>
+                <h2 className="font-display text-sm font-bold text-slate-900">Base URL Layanan Mitra</h2>
+                <p className="mt-0.5 text-xs text-[#8790A2]">
+                  Isi alamat ngrok / Cloudflare tunnel milik CRM, HRM, dan SCM. Berlaku langsung tanpa restart container.
+                </p>
+              </div>
+
+              <div className="space-y-3">
+                {[
+                  { name: "crm", label: "CRM API", desc: "Sinkronisasi invoice & event pelanggan" },
+                  { name: "hrm", label: "HRM API", desc: "Autentikasi SSO & status pembayaran payroll" },
+                  { name: "scm", label: "SCM API", desc: "Persetujuan PO & notifikasi vendor.paid" },
+                ].map((svc) => {
+                  const test = endpointTests[svc.name];
+                  return (
+                    <div key={svc.name} className="rounded-xl border border-[#E6E9F0] bg-[#F7F8FB] p-4 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-bold text-slate-900">{svc.label}</div>
+                          <div className="text-[11px] text-[#8790A2]">{svc.desc}</div>
+                        </div>
+                        {test && (
+                          <StatusPill
+                            status={test.ok ? "APPROVED" : "REJECTED"}
+                            customLabel={test.ok ? `Terhubung · ${test.latency_ms} ms` : `Gagal · ${test.detail}`}
+                          />
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          value={endpoints[svc.name] || ""}
+                          onChange={(e) => setEndpoints({ ...endpoints, [svc.name]: e.target.value })}
+                          placeholder="https://xxxx.ngrok-free.dev"
+                          className="min-w-0 flex-1 rounded-xl border border-[#D5DBE6] bg-white px-3.5 py-2 font-mono-num text-xs outline-none focus:border-[#E11D2E]"
+                        />
+                        <button
+                          type="button"
+                          disabled={busyKey === `test-${svc.name}`}
+                          onClick={() => testEndpoint(svc.name)}
+                          className="rounded-xl border border-[#D5DBE6] bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                        >
+                          {busyKey === `test-${svc.name}` ? "Menguji..." : "Tes Koneksi"}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex justify-end pt-1">
+                <button
+                  type="button"
+                  disabled={busyKey === "save-endpoints"}
+                  onClick={saveEndpoints}
+                  className="rounded-xl bg-[#E11D2E] px-5 py-2.5 text-xs font-bold text-white shadow-sm shadow-rose-600/20 transition hover:bg-[#BE123C] disabled:opacity-50 cursor-pointer"
+                >
+                  {busyKey === "save-endpoints" ? "Menyimpan..." : "Simpan Semua URL"}
+                </button>
+              </div>
+            </div>
+          )}
         </main>
       </div>
+
+      {/* Confirm AR Payment Modal */}
+      {confirmingInvoice && (
+        <ConfirmPaymentModal
+          invoice={confirmingInvoice}
+          busy={busyKey === `inv-${confirmingInvoice.invoice_no}`}
+          onCancel={() => setConfirmingInvoice(null)}
+          onConfirm={(amt, ref) => confirmPayment(confirmingInvoice.invoice_no, amt, ref)}
+        />
+      )}
+
+      {/* Reject Payroll Modal */}
+      {rejectingRunId && (
+        <RejectModal
+          runId={rejectingRunId}
+          busy={busyKey === `pay-${rejectingRunId}`}
+          onCancel={() => setRejectingRunId(null)}
+          onConfirm={(note) => decidePayroll(rejectingRunId, "reject", note)}
+        />
+      )}
+
+      {/* Floating Toasts */}
+      <ToastStack
+        items={toasts}
+        onDismiss={(id) => setToasts((prev) => prev.filter((item) => item.id !== id))}
+      />
     </div>
   );
 }
