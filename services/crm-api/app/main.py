@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -22,6 +23,7 @@ from shared.auth import (
     verify_password,
 )
 from shared.config import settings
+from shared.endpoint_admin import make_router as make_endpoint_router, startup_load as load_endpoints
 from shared.event_receiver import create_events_router
 from shared.ids import next_code
 from shared.outbox import enqueue_event, run_relay
@@ -52,6 +54,7 @@ UPLOAD_ROOT = Path(os.getenv("CRM_UPLOAD_DIR", "uploads"))
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
+    load_endpoints(SessionLocal)
     relay_task = asyncio.create_task(run_relay(SessionLocal, OutboxEvent, DeadLetterEvent))
     try:
         yield
@@ -77,6 +80,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(make_endpoint_router(get_db, ("CRM_MANAGER", "DIRECTOR"), ("hrm", "scm", "finance")))
 
 
 def _now_wib_dt() -> datetime:
@@ -138,11 +142,14 @@ async def _fetch_package_kit(sku: str, correlation_id: str) -> list[dict[str, An
 
 
 async def _validate_referral(referral_code: str, correlation_id: str) -> str | None:
-    async with httpx.AsyncClient(timeout=3.0) as client:
-        r = await client.get(
-            f"{settings.HRM_API_URL}/api/v1/referrals/{referral_code}",
-            headers=service_headers("crm", ["referrals:read"], correlation_id=correlation_id),
-        )
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            r = await client.get(
+                f"{settings.HRM_API_URL}/api/v1/referrals/{referral_code}",
+                headers=service_headers("crm", ["referrals:read"], correlation_id=correlation_id),
+            )
+    except httpx.HTTPError:
+        raise HTTPException(status_code=502, detail="Gagal memvalidasi kode referral ke HRM")
     if r.status_code == 404:
         raise HTTPException(status_code=404, detail=f"Kode referral {referral_code} tidak ditemukan")
     if r.status_code != 200:
@@ -1210,7 +1217,16 @@ def create_public_support_ticket(body: PublicSupportRequest, db: Session = Depen
     email = body.email.strip().lower()
     cust = db.query(Customer).filter_by(email=email).first()
     if not cust:
-        raise HTTPException(status_code=404, detail="Email tidak terdaftar sebagai pelanggan TelcoNusa")
+        cust = Customer(
+            customer_code=_next_customer_code(db),
+            full_name=body.full_name.strip()[:120],
+            email=email,
+            whatsapp_number=(body.whatsapp_number or "-")[:20],
+            password_hash=hash_password(secrets.token_urlsafe(16)),
+            customer_type="PROSPECT",
+        )
+        db.add(cust)
+        db.flush()
 
     t_code = _next_ticket_code(db)
     t = Ticket(
@@ -1339,6 +1355,14 @@ def _handle_stock_returned(db: Session, event: dict) -> None:
         t.stock_request_no = data.get("stock_request_no") or t.stock_request_no
 
 
+def _handle_stockrequest_cancelled(db: Session, event: dict) -> None:
+    data = event.get("data", {})
+    t = db.query(Ticket).filter_by(ticket_code=data.get("ticket_code")).first()
+    if t:
+        t.materials_status = "CANCELLED"
+        t.stock_request_no = data.get("stock_request_no") or t.stock_request_no
+
+
 app.include_router(
     create_events_router(
         get_db,
@@ -1348,6 +1372,7 @@ app.include_router(
             "invoice.paid": _handle_invoice_paid,
             "stockrequest.pending": _handle_stockrequest_pending,
             "stockrequest.ready": _handle_stockrequest_ready,
+            "stockrequest.cancelled": _handle_stockrequest_cancelled,
             "stock.issued": _handle_stock_issued,
             "stock.returned": _handle_stock_returned,
         },

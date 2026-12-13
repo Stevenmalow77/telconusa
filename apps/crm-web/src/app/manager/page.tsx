@@ -179,6 +179,11 @@ export default function CRMManagerDashboardPage() {
             <Link href="/teknisi" className="block px-3.5 py-2 rounded-xl text-slate-300 hover:bg-white/5 hover:text-white">
               Portal Teknisi Lapangan →
             </Link>
+            {["CRM_MANAGER", "DIRECTOR"].includes(user?.role) && (
+              <Link href="/pengaturan" className="block px-3.5 py-2 rounded-xl text-slate-300 hover:bg-white/5 hover:text-white">
+                Koneksi Layanan ⚙
+              </Link>
+            )}
             <a href={buildEmployeeSsoUrl(token)} className="block px-3.5 py-2 rounded-xl text-slate-300 hover:bg-white/5 hover:text-white">
               Portal Karyawan (HRM ESS) ↗
             </a>

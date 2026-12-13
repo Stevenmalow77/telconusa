@@ -45,19 +45,22 @@ provides:
   - {id: technician.rated, status: LIVE, since: '2026-12-04', test: services/crm-api/tests/test_crm_flow.py}
 consumes:
   api:
-  - {id: 'GET /api/v1/customers/{customer_code}/invoices', from: finance, status: PLANNED}
-  - {id: GET /api/v1/employees/available, from: hrm, status: PLANNED}
-  - {id: 'GET /api/v1/employees/{employee_code}', from: hrm, status: PLANNED}
-  - {id: 'GET /api/v1/package-kits/{sku}', from: scm, status: PLANNED}
-  - {id: 'GET /api/v1/referrals/{code}', from: hrm, status: PLANNED}
-  - {id: 'GET /api/v1/stock/{sku}', from: scm, status: PLANNED}
+  - {id: 'GET /api/v1/customers/{customer_code}/invoices', from: finance, status: MOCKED}
+  - {id: GET /api/v1/employees/available, from: hrm, status: MOCKED}
+  - {id: 'GET /api/v1/employees/{employee_code}', from: hrm, status: MOCKED}
+  - {id: 'GET /api/v1/package-kits/{sku}', from: scm, status: MOCKED}
+  - {id: 'GET /api/v1/referrals/{code}', from: hrm, status: MOCKED}
+  - {id: 'GET /api/v1/stock/{sku}', from: scm, status: MOCKED}
   events:
-  - {id: invoice.issued, from: finance, status: PLANNED}
-  - {id: invoice.paid, from: finance, status: PLANNED}
-  - {id: stock.issued, from: scm, status: PLANNED}
-  - {id: stock.returned, from: scm, status: PLANNED}
-  - {id: stockrequest.pending, from: scm, status: PLANNED}
-  - {id: stockrequest.ready, from: scm, status: PLANNED}
+  - {id: invoice.issued, from: finance, status: MOCKED}
+  - {id: invoice.paid, from: finance, status: MOCKED}
+  - {id: shipment.delivered, from: scm, status: PLANNED}
+  - {id: stock.issued, from: scm, status: MOCKED}
+  - {id: stock.low, from: scm, status: PLANNED}
+  - {id: stock.returned, from: scm, status: MOCKED}
+  - {id: stockrequest.cancelled, from: scm, status: MOCKED}
+  - {id: stockrequest.pending, from: scm, status: MOCKED}
+  - {id: stockrequest.ready, from: scm, status: MOCKED}
 ---
 
 # Track CRM
@@ -122,10 +125,13 @@ Temuan review kode `services/crm-api` per 2026-11-25. Baseline sengaja tidak men
 
 ## Requests
 
-_Belum ada. Tim lain menambah baris `- dari <track>, <tanggal>: <permintaan>` lewat PR._
+- dari scm, 2026-11-27: terbitkan event `ticket.cancelled` (kontrak baru) agar SCM bisa melepas Reservasi saat tiket dibatalkan.
+- dari scm, 2026-11-27: terima `stockrequest.cancelled` dan tambah nilai `CANCELLED` pada enum `materials_status` (`contracts/variable_standards.md` bagian 4).
+- dari scm, 2026-11-27: `stock.low` dan `shipment.delivered` (Tier 2) tersedia bila CRM ingin menampilkan peringatan stok atau status transfer.
 
 ## Decisions
 
+- 2026-12-11: halaman Koneksi Layanan menyimpan base URL layanan lain di tabel `service_endpoints`; perubahan langsung dipakai untuk HTTP dan event keluar.
 - 2026-11-25: tiket menggantikan work order; langganan menjadi satuan data; invoice diminta CRM lewat `invoice.requested`; penugasan oleh manajer CRM.
 
 ## Cara membaca status

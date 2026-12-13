@@ -38,49 +38,82 @@ Consumers are shown as `track:status` using the status each consumer declares in
 | crm | API | `POST /api/v1/tickets/{ticket_code}/rating` | LIVE | 2026-12-04 | - |
 | crm | API | `POST /api/v1/tickets/{ticket_code}/resolve` | LIVE | 2026-12-04 | - |
 | crm | API | `POST /api/v1/tickets/{ticket_code}/start` | LIVE | 2026-12-04 | - |
-| crm | Event | `invoice.requested` | LIVE | 2026-12-04 | finance:PLANNED |
-| crm | Event | `referral.used` | LIVE | 2026-12-04 | hrm:PLANNED |
+| crm | Event | `invoice.requested` | LIVE | 2026-12-04 | finance:MOCKED |
+| crm | Event | `referral.used` | LIVE | 2026-12-04 | hrm:MOCKED |
 | crm | Event | `subscription.activated` | LIVE | 2026-12-04 | finance:PLANNED |
-| crm | Event | `technician.rated` | LIVE | 2026-12-04 | hrm:PLANNED |
-| crm | Event | `ticket.assigned` | LIVE | 2026-12-04 | hrm:PLANNED, scm:PLANNED |
-| crm | Event | `ticket.created` | LIVE | 2026-12-04 | scm:PLANNED |
-| crm | Event | `ticket.items_reported` | LIVE | 2026-12-04 | scm:PLANNED |
-| crm | Event | `ticket.resolved` | LIVE | 2026-12-04 | hrm:PLANNED |
-| finance | API | `GET /api/v1/customers/{customer_code}/invoices` | MOCKED | 2026-11-25 | crm:PLANNED |
+| crm | Event | `technician.rated` | LIVE | 2026-12-04 | hrm:MOCKED |
+| crm | Event | `ticket.assigned` | LIVE | 2026-12-04 | hrm:MOCKED, scm:MOCKED |
+| crm | Event | `ticket.created` | LIVE | 2026-12-04 | scm:MOCKED |
+| crm | Event | `ticket.items_reported` | LIVE | 2026-12-04 | scm:MOCKED |
+| crm | Event | `ticket.resolved` | LIVE | 2026-12-04 | hrm:MOCKED |
+| finance | API | `GET /api/v1/customers/{customer_code}/invoices` | MOCKED | 2026-11-25 | crm:MOCKED |
 | finance | API | `GET /api/v1/dashboard/summary` | MOCKED | 2026-11-25 | - |
 | finance | API | `GET /api/v1/invoices` | MOCKED | 2026-11-25 | - |
 | finance | API | `GET /api/v1/invoices/{invoice_no}` | MOCKED | 2026-11-25 | - |
+| finance | API | `GET /api/v1/purchase-orders/pending` | MOCKED | 2026-12-11 | - |
 | finance | API | `GET /api/v1/reports/trial-balance` | MOCKED | 2026-11-25 | - |
 | finance | API | `POST /api/v1/budgets/check` | MOCKED | 2026-11-25 | scm:PLANNED |
 | finance | API | `POST /api/v1/invoices/{invoice_no}/confirm-payment` | MOCKED | 2026-11-25 | - |
 | finance | API | `POST /api/v1/invoices/{invoice_no}/send` | MOCKED | 2026-11-25 | - |
-| finance | Event | `invoice.issued` | MOCKED | 2026-11-25 | crm:PLANNED |
-| finance | Event | `invoice.paid` | MOCKED | 2026-11-25 | crm:PLANNED |
-| hrm | API | `GET /api/v1/auth/me` | MOCKED | 2026-11-25 | - |
-| hrm | API | `GET /api/v1/employees/available` | MOCKED | 2026-11-25 | crm:PLANNED |
-| hrm | API | `GET /api/v1/employees/{employee_code}` | MOCKED | 2026-11-25 | crm:PLANNED |
-| hrm | API | `GET /api/v1/referrals/{code}` | MOCKED | 2026-11-25 | crm:PLANNED |
-| hrm | API | `POST /api/v1/auth/login` | MOCKED | 2026-11-25 | - |
-| hrm | API | `POST /api/v1/referrals` | MOCKED | 2026-11-25 | - |
-| scm | API | `GET /api/v1/dashboard/summary` | MOCKED | 2026-11-25 | - |
-| scm | API | `GET /api/v1/package-kits/{sku}` | MOCKED | 2026-11-25 | crm:PLANNED |
-| scm | API | `GET /api/v1/stock-requests` | MOCKED | 2026-11-25 | - |
-| scm | API | `GET /api/v1/stock-requests/{stock_request_no}` | MOCKED | 2026-11-25 | - |
-| scm | API | `GET /api/v1/stock/{sku}` | MOCKED | 2026-11-25 | crm:PLANNED |
-| scm | API | `POST /api/v1/purchase-orders` | MOCKED | 2026-11-25 | - |
-| scm | API | `POST /api/v1/stock-requests/{stock_request_no}/flag-damaged` | MOCKED | 2026-11-25 | - |
-| scm | API | `POST /api/v1/stock-requests/{stock_request_no}/issue` | MOCKED | 2026-11-25 | - |
-| scm | API | `POST /api/v1/stock-requests/{stock_request_no}/issue-extra` | MOCKED | 2026-11-25 | - |
-| scm | Event | `stock.issued` | MOCKED | 2026-11-25 | crm:PLANNED |
-| scm | Event | `stock.returned` | MOCKED | 2026-11-25 | crm:PLANNED |
-| scm | Event | `stockrequest.pending` | MOCKED | 2026-11-25 | crm:PLANNED |
-| scm | Event | `stockrequest.ready` | MOCKED | 2026-11-25 | crm:PLANNED |
+| finance | API | `POST /api/v1/purchase-orders/{po_no}/decision` | MOCKED | 2026-12-11 | - |
+| finance | Event | `invoice.issued` | MOCKED | 2026-11-25 | crm:MOCKED |
+| finance | Event | `invoice.paid` | MOCKED | 2026-11-25 | crm:MOCKED |
+| hrm | API | `GET /api/v1/auth/me` | LIVE | 2026-12-11 | - |
+| hrm | API | `GET /api/v1/employees/available` | LIVE | 2026-12-11 | crm:MOCKED |
+| hrm | API | `GET /api/v1/employees/{employee_code}` | LIVE | 2026-12-11 | crm:MOCKED |
+| hrm | API | `GET /api/v1/referrals/{code}` | LIVE | 2026-12-11 | crm:MOCKED |
+| hrm | API | `POST /api/v1/auth/login` | LIVE | 2026-12-11 | - |
+| hrm | API | `POST /api/v1/referrals` | LIVE | 2026-12-11 | - |
+| scm | API | `GET /api/v1/assets/units` | LIVE | 2026-11-29 | - |
+| scm | API | `GET /api/v1/assets/units/{serial_number}` | LIVE | 2026-11-29 | - |
+| scm | API | `GET /api/v1/audit-logs` | LIVE | 2026-11-27 | - |
+| scm | API | `GET /api/v1/dashboard/summary` | LIVE | 2026-11-27 | - |
+| scm | API | `GET /api/v1/items` | LIVE | 2026-11-27 | - |
+| scm | API | `GET /api/v1/package-kits` | LIVE | 2026-11-27 | - |
+| scm | API | `GET /api/v1/package-kits/{sku}` | LIVE | 2026-11-27 | crm:MOCKED |
+| scm | API | `GET /api/v1/purchase-orders` | LIVE | 2026-11-29 | - |
+| scm | API | `GET /api/v1/purchase-orders/{po_no}` | LIVE | 2026-11-29 | - |
+| scm | API | `GET /api/v1/purchase-requests` | LIVE | 2026-11-29 | - |
+| scm | API | `GET /api/v1/purchase-requests/{purchase_request_no}` | LIVE | 2026-11-29 | - |
+| scm | API | `GET /api/v1/stock-requests` | LIVE | 2026-11-26 | - |
+| scm | API | `GET /api/v1/stock-requests/{stock_request_no}` | LIVE | 2026-11-26 | - |
+| scm | API | `GET /api/v1/stock/balances` | LIVE | 2026-11-27 | - |
+| scm | API | `GET /api/v1/stock/{sku}` | LIVE | 2026-11-27 | crm:MOCKED |
+| scm | API | `GET /api/v1/vendors` | LIVE | 2026-11-27 | - |
+| scm | API | `GET /api/v1/warehouses` | LIVE | 2026-11-27 | - |
+| scm | API | `PATCH /api/v1/items/{sku}` | LIVE | 2026-11-27 | - |
+| scm | API | `PATCH /api/v1/vendors/{code}` | LIVE | 2026-11-27 | - |
+| scm | API | `POST /api/v1/assets/units/{serial_number}/inspect` | LIVE | 2026-11-29 | - |
+| scm | API | `POST /api/v1/items` | LIVE | 2026-11-27 | - |
+| scm | API | `POST /api/v1/purchase-orders` | LIVE | 2026-11-29 | - |
+| scm | API | `POST /api/v1/purchase-orders/{po_no}/approve` | LIVE | 2026-11-29 | - |
+| scm | API | `POST /api/v1/purchase-orders/{po_no}/receipts` | LIVE | 2026-11-29 | - |
+| scm | API | `POST /api/v1/purchase-orders/{po_no}/reject` | LIVE | 2026-11-29 | - |
+| scm | API | `POST /api/v1/purchase-requests/{purchase_request_no}/create-po` | LIVE | 2026-11-29 | - |
+| scm | API | `POST /api/v1/stock-requests/{stock_request_no}/cancel` | LIVE | 2026-11-27 | - |
+| scm | API | `POST /api/v1/stock-requests/{stock_request_no}/flag-damaged` | LIVE | 2026-11-26 | - |
+| scm | API | `POST /api/v1/stock-requests/{stock_request_no}/issue` | LIVE | 2026-11-26 | - |
+| scm | API | `POST /api/v1/stock-requests/{stock_request_no}/issue-extra` | LIVE | 2026-11-26 | - |
+| scm | API | `POST /api/v1/transfers` | LIVE | 2026-11-27 | - |
+| scm | API | `POST /api/v1/transfers/{transfer_no}/dispatch` | LIVE | 2026-11-27 | - |
+| scm | API | `POST /api/v1/transfers/{transfer_no}/receive` | LIVE | 2026-11-27 | - |
+| scm | API | `POST /api/v1/vendors` | LIVE | 2026-11-27 | - |
+| scm | API | `PUT /api/v1/package-kits/{sku}` | LIVE | 2026-11-27 | - |
+| scm | Event | `goods.received` | LIVE | 2026-12-11 | finance:MOCKED |
+| scm | Event | `po.approved` | LIVE | 2026-12-11 | finance:MOCKED |
+| scm | Event | `shipment.delivered` | MOCKED | 2026-11-27 | crm:PLANNED |
+| scm | Event | `stock.issued` | LIVE | 2026-11-26 | crm:MOCKED |
+| scm | Event | `stock.low` | LIVE | 2026-12-11 | crm:PLANNED |
+| scm | Event | `stock.returned` | LIVE | 2026-11-26 | crm:MOCKED |
+| scm | Event | `stockrequest.cancelled` | LIVE | 2026-12-11 | crm:MOCKED |
+| scm | Event | `stockrequest.pending` | LIVE | 2026-11-26 | crm:MOCKED |
+| scm | Event | `stockrequest.ready` | LIVE | 2026-11-26 | crm:MOCKED |
 
 ## Summary per track
 
 | Track | PLANNED | MOCKED | LIVE | CHANGING | DEPRECATED | Total |
 | --- | --- | --- | --- | --- | --- | --- |
 | crm | 0 | 0 | 28 | 0 | 0 | 28 |
-| finance | 0 | 10 | 0 | 0 | 0 | 10 |
-| hrm | 0 | 6 | 0 | 0 | 0 | 6 |
-| scm | 0 | 13 | 0 | 0 | 0 | 13 |
+| finance | 0 | 12 | 0 | 0 | 0 | 12 |
+| hrm | 0 | 0 | 6 | 0 | 0 | 6 |
+| scm | 0 | 1 | 43 | 0 | 0 | 44 |
