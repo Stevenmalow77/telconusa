@@ -1,11 +1,15 @@
+import asyncio
 import json
-import logging
-import uuid
-from datetime import date, datetime
-from typing import Optional
+import os
+import re
+import secrets
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Optional
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -20,31 +24,53 @@ from shared.auth import (
 )
 from shared.config import settings
 from shared.endpoint_admin import make_router as make_endpoint_router, startup_load as load_endpoints
-from shared.events import publish_event, verify_signature
-from shared.schemas import WIB, HealthResponse, now_wib_iso
-from shared.service_auth import service_headers
+from shared.event_receiver import create_events_router
+from shared.ids import next_code
+from shared.outbox import enqueue_event, run_relay
+from shared.schemas import HealthResponse, now_wib_iso
+from shared.service_auth import require_service, service_headers
 from shared.transitions import MACHINES
 
 from app.database import SessionLocal, get_db
 from app.models import (
-    Campaign,
     CatalogProduct,
     CoverageArea,
     Customer,
     CustomerInstallAddress,
+    DeadLetterEvent,
+    IdCounter,
     Order,
     OutboxEvent,
     ProcessedEvent,
+    SiteProfile,
     Subscription,
     TechnicianRating,
     Ticket,
-    WorkOrder,
 )
+
+UPLOAD_ROOT = Path(os.getenv("CRM_UPLOAD_DIR", "uploads"))
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
+    load_endpoints(SessionLocal)
+    relay_task = asyncio.create_task(run_relay(SessionLocal, OutboxEvent, DeadLetterEvent))
+    try:
+        yield
+    finally:
+        relay_task.cancel()
+        try:
+            await relay_task
+        except asyncio.CancelledError:
+            pass
+
 
 app = FastAPI(
     title="TelcoNusa CRM API",
-    version="2.1.0",
-    description="Divisi CRM — Storefront Personal, Registrasi Pelanggan, Order + Referral (Auth-Gated), Work Order Teknisi, Tiket SLA & CS 24/7, Rating Teknisi.",
+    version="3.0.0",
+    description="Divisi CRM — Storefront Personal, Langganan, Order + Referral, Tiket Lapangan, Profil Lokasi, Rating Teknisi.",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -57,9 +83,81 @@ app.add_middleware(
 app.include_router(make_endpoint_router(get_db, ("CRM_MANAGER", "DIRECTOR"), ("hrm", "scm", "finance")))
 
 
-@app.on_event("startup")
-def _load_endpoint_overrides() -> None:
-    load_endpoints(SessionLocal)
+def _now_wib_dt() -> datetime:
+    return datetime.now(timezone(timedelta(hours=7))).replace(tzinfo=None)
+
+
+def _installation_label(ticket_status: str | None) -> str:
+    if ticket_status in ("RESOLVED", "CLOSED"):
+        return "Selesai"
+    if ticket_status in ("ASSIGNED", "IN_PROGRESS", "REOPENED"):
+        return "Sedang diproses"
+    return "Menunggu penugasan"
+
+
+def _load_json_list(raw: str | None) -> list[Any]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    except ValueError:
+        return []
+
+
+def _next_customer_code(db: Session) -> str:
+    return next_code(db, IdCounter, "CUS", "CUS-{n:06d}")
+
+
+def _next_address_code(db: Session) -> str:
+    return next_code(db, IdCounter, "ADR", "ADR-{n:06d}")
+
+
+def _next_order_no(db: Session) -> str:
+    return next_code(db, IdCounter, "ORD-2026", "ORD-2026-{n:06d}")
+
+
+def _next_subscription_code(db: Session) -> str:
+    return next_code(db, IdCounter, "SUB", "SUB-{n:06d}")
+
+
+def _next_ticket_code(db: Session) -> str:
+    return next_code(db, IdCounter, "TKT", "TKT-{n:06d}")
+
+
+async def _fetch_package_kit(sku: str, correlation_id: str) -> list[dict[str, Any]]:
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            r = await client.get(
+                f"{settings.SCM_API_URL}/api/v1/package-kits/{sku}",
+                headers=service_headers("crm", ["packagekits:read"], correlation_id=correlation_id),
+            )
+            if r.status_code == 200:
+                data = r.json()
+                items = data.get("items") or data.get("required_items") or []
+                return items if isinstance(items, list) else []
+    except httpx.HTTPError:
+        pass
+    return []
+
+
+async def _validate_referral(referral_code: str, correlation_id: str) -> str | None:
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            r = await client.get(
+                f"{settings.HRM_API_URL}/api/v1/referrals/{referral_code}",
+                headers=service_headers("crm", ["referrals:read"], correlation_id=correlation_id),
+            )
+    except httpx.HTTPError:
+        raise HTTPException(status_code=502, detail="Gagal memvalidasi kode referral ke HRM")
+    if r.status_code == 404:
+        raise HTTPException(status_code=404, detail=f"Kode referral {referral_code} tidak ditemukan")
+    if r.status_code != 200:
+        raise HTTPException(status_code=502, detail="Gagal memvalidasi kode referral ke HRM")
+    data = r.json()
+    if data.get("is_active") is False:
+        raise HTTPException(status_code=409, detail=f"Kode referral {referral_code} tidak aktif")
+    return data.get("employee_code")
 
 
 class CustomerRegisterRequest(BaseModel):
@@ -75,24 +173,65 @@ class CustomerLoginRequest(BaseModel):
     password: str
 
 
-class AuthenticatedOrderRequest(BaseModel):
-    install_address: str = Field(..., min_length=5)
-    city_code: str = Field(..., pattern="^(JKT|BDG|SBY)$")
-    postal_code: str = Field(..., min_length=3, max_length=10)
-    sku: str
-    referral_code: Optional[str] = None
-    customer_code: Optional[str] = None
-
-
-class PublicOrderRequest(BaseModel):
-    full_name: Optional[str] = None
+class RecipientInput(BaseModel):
+    name: str = Field(..., min_length=2, max_length=120)
+    whatsapp: str = Field(..., min_length=8, max_length=20)
     email: Optional[str] = None
-    whatsapp_number: Optional[str] = None
-    install_address: str = Field(..., min_length=5)
+
+
+class InstallAddressInput(BaseModel):
+    address: str = Field(..., min_length=5)
     city_code: str = Field(..., pattern="^(JKT|BDG|SBY)$")
     postal_code: str = Field(..., min_length=3, max_length=10)
+
+
+class OrderCreateRequest(BaseModel):
+    recipient: RecipientInput
+    install_address: InstallAddressInput
     sku: str
     referral_code: Optional[str] = None
+
+
+class TicketCreateRequest(BaseModel):
+    subscription_code: Optional[str] = None
+    type: str = Field(default="COMPLAINT", pattern="^(MAINTENANCE|COMPLAINT)$")
+    priority: Optional[str] = Field(default="P2", pattern="^P[1-4]$")
+    subject: str = Field(..., min_length=3, max_length=160)
+    description: str = Field(..., min_length=3)
+
+
+class TicketAssignRequest(BaseModel):
+    technician_employee_id: str
+
+
+class ItemReportLine(BaseModel):
+    item_sku: str
+    used: int = Field(..., ge=0)
+    returned: int = Field(..., ge=0)
+    serial_numbers_installed: Optional[list[str]] = None
+
+
+class TicketItemsReportRequest(BaseModel):
+    lines: list[ItemReportLine] = Field(..., min_length=1)
+
+
+class SiteProfileInput(BaseModel):
+    latitude: float
+    longitude: float
+    ont_serial_number: str = Field(..., min_length=1, max_length=40)
+    signal_dbm: float
+    speedtest_mbps: float
+    site_condition_notes: str = Field(..., min_length=1)
+
+
+class TicketResolveRequest(BaseModel):
+    site_profile: SiteProfileInput
+    resolution_notes: Optional[str] = None
+
+
+class TicketRatingRequest(BaseModel):
+    rating_score: int = Field(..., ge=1, le=5)
+    rating_comment: Optional[str] = None
 
 
 class PublicSupportRequest(BaseModel):
@@ -102,474 +241,6 @@ class PublicSupportRequest(BaseModel):
     priority: str = Field(default="P3", pattern="^P[1-4]$")
     subject: str = Field(..., min_length=3, max_length=160)
     description: str = Field(..., min_length=5)
-
-
-class TechnicianRatingRequest(BaseModel):
-    work_order_id: str
-    rating_score: int = Field(..., ge=1, le=5)
-    rating_comment: Optional[str] = None
-
-
-class WorkOrderAssignRequest(BaseModel):
-    technician_employee_id: str
-
-
-class WorkOrderUpdateRequest(BaseModel):
-    installation_status: str
-    ont_serial_number: Optional[str] = None
-    cable_used_meters: Optional[int] = None
-    signal_dbm: Optional[float] = None
-    speedtest_mbps: Optional[float] = None
-    site_condition_notes: Optional[str] = None
-
-
-class TicketCreateRequest(BaseModel):
-    subscription_code: Optional[str] = None
-    type: str = Field(default="COMPLAINT", pattern="^(MAINTENANCE|COMPLAINT)$")
-    customer_code: Optional[str] = None
-    priority: str = Field(default="P2", pattern="^P[1-4]$")
-    subject: str = Field(..., min_length=3, max_length=160)
-    description: str = Field(..., min_length=3)
-
-
-class TicketAssignRequest(BaseModel):
-    technician_employee_id: str
-
-
-class TicketItemsReportLine(BaseModel):
-    item_sku: str
-    used: int = Field(..., ge=0)
-    returned: int = Field(..., ge=0)
-    serial_numbers_installed: Optional[list[str]] = None
-
-
-class TicketItemsReportRequest(BaseModel):
-    lines: list[TicketItemsReportLine] = Field(..., min_length=1)
-
-
-class SiteProfileRequest(BaseModel):
-    latitude: float
-    longitude: float
-    ont_serial_number: str
-    signal_dbm: float
-    speedtest_mbps: float
-    site_condition_notes: str
-
-
-class TicketResolveRequest(BaseModel):
-    site_profile: SiteProfileRequest
-    resolution_notes: Optional[str] = None
-
-
-class TicketRatingRequest(BaseModel):
-    rating_score: int = Field(..., ge=1, le=5)
-    rating_comment: Optional[str] = None
-
-
-logger = logging.getLogger("telconusa.crm")
-
-INSTALLATION_LABELS = {
-    "OPEN": "Menunggu penugasan",
-    "ASSIGNED": "Menunggu penugasan",
-    "IN_PROGRESS": "Sedang diproses",
-    "REOPENED": "Sedang diproses",
-    "RESOLVED": "Selesai",
-    "CLOSED": "Selesai",
-    "CANCELLED": "Selesai",
-}
-
-LABEL_STATUSES = {
-    "Menunggu penugasan": ("OPEN", "ASSIGNED"),
-    "Sedang diproses": ("IN_PROGRESS", "REOPENED"),
-    "Selesai": ("RESOLVED", "CLOSED", "CANCELLED"),
-}
-
-
-def _next_customer_code(db: Session) -> str:
-    n = db.query(Customer).count() + 459
-    while db.query(Customer).filter_by(customer_code=f"CUS-{n:06d}").first():
-        n += 1
-    return f"CUS-{n:06d}"
-
-
-def _next_address_code(db: Session) -> str:
-    n = db.query(CustomerInstallAddress).count() + 1
-    while db.query(CustomerInstallAddress).filter_by(address_code=f"ADR-{n:06d}").first():
-        n += 1
-    return f"ADR-{n:06d}"
-
-
-def _next_order_no(db: Session) -> str:
-    n = db.query(Order).count() + 124
-    while db.query(Order).filter_by(order_no=f"ORD-2026-{n:06d}").first():
-        n += 1
-    return f"ORD-2026-{n:06d}"
-
-
-def _next_wo_code(db: Session) -> str:
-    n = db.query(WorkOrder).count() + 1
-    while db.query(WorkOrder).filter_by(work_order_code=f"WO-{n:06d}").first():
-        n += 1
-    return f"WO-{n:06d}"
-
-
-def _next_ticket_code(db: Session) -> str:
-    n = db.query(Ticket).count() + 1
-    while db.query(Ticket).filter_by(ticket_code=f"TKT-{n:06d}").first():
-        n += 1
-    return f"TKT-{n:06d}"
-
-
-def _next_subscription_code(db: Session) -> str:
-    n = db.query(Subscription).count() + 1
-    while db.query(Subscription).filter_by(subscription_code=f"SUB-{n:06d}").first():
-        n += 1
-    return f"SUB-{n:06d}"
-
-
-def _now_wib() -> datetime:
-    return datetime.now(WIB).replace(tzinfo=None)
-
-
-def _move_order(order: Order, target: str) -> None:
-    """Ikuti transisi sah; loncatan SUBMITTED -> PAID lewat AWAITING_PAYMENT."""
-    if MACHINES["ORDER"].can(order.status, "AWAITING_PAYMENT") and MACHINES["ORDER"].can("AWAITING_PAYMENT", target):
-        order.status = "AWAITING_PAYMENT"
-    if MACHINES["ORDER"].can(order.status, target):
-        order.status = target
-
-
-def _installation_label(status: str) -> str:
-    return INSTALLATION_LABELS.get(status, "Sedang diproses")
-
-
-def _enqueue_event(db: Session, event_type: str, correlation_id: str, payload: dict) -> None:
-    db.add(OutboxEvent(event_type=event_type, correlation_id=correlation_id, payload_json=json.dumps(payload)))
-
-
-def _address_payload(addr: Optional[CustomerInstallAddress]) -> dict:
-    if not addr:
-        return {"address_code": "", "address": "-", "city_code": "", "postal_code": ""}
-    return {
-        "address_code": addr.address_code,
-        "address": addr.install_address,
-        "city_code": addr.city_code,
-        "postal_code": addr.postal_code,
-    }
-
-
-def _recipient_payload(cust: Optional[Customer]) -> dict:
-    if not cust:
-        return {"name": "-", "whatsapp": "-"}
-    recipient = {"name": cust.full_name, "whatsapp": cust.whatsapp_number}
-    if cust.email:
-        recipient["email"] = cust.email
-    return recipient
-
-
-def _site_profile_json(profile: SiteProfileRequest) -> str:
-    return json.dumps(profile.model_dump())
-
-
-def _load_site_profile(ticket: Ticket) -> Optional[dict]:
-    if not ticket.site_profile:
-        return None
-    try:
-        return json.loads(ticket.site_profile)
-    except ValueError:
-        return None
-
-
-def _subscription_of(db: Session, ticket: Ticket) -> Optional[Subscription]:
-    if not ticket.subscription_id:
-        return None
-    return db.query(Subscription).filter_by(id=ticket.subscription_id).first()
-
-
-def _address_for(db: Session, subscription: Optional[Subscription], customer_id: str) -> Optional[CustomerInstallAddress]:
-    if subscription and subscription.install_address_id:
-        addr = db.query(CustomerInstallAddress).filter_by(id=subscription.install_address_id).first()
-        if addr:
-            return addr
-    return (
-        db.query(CustomerInstallAddress)
-        .filter_by(customer_id=customer_id)
-        .order_by(CustomerInstallAddress.address_code)
-        .first()
-    )
-
-
-def _ticket_for_order(db: Session, order_id: str) -> Optional[Ticket]:
-    """Tiket instalasi milik order ini (lewat langganan), kalau ada."""
-    subscription = db.query(Subscription).filter_by(order_id=order_id).first()
-    if not subscription:
-        return None
-    return (
-        db.query(Ticket)
-        .filter(Ticket.subscription_id == subscription.id, Ticket.ticket_type == "INSTALLATION")
-        .first()
-    )
-
-
-def _order_of(db: Session, subscription: Optional[Subscription]) -> Optional[Order]:
-    if not subscription:
-        return None
-    return db.query(Order).filter_by(id=subscription.order_id).first()
-
-
-def _assert_assigned_technician(ticket: Ticket, user: dict) -> None:
-    assigned = ticket.assigned_technician_id
-    if assigned and assigned != user.get("sub"):
-        raise HTTPException(status_code=403, detail="Tiket ini ditugaskan ke teknisi lain")
-
-
-async def _fetch_required_items(sku: str) -> list[dict]:
-    """Salinan daftar barang paket dari SCM; [] bila SCM tidak dapat dihubungi."""
-    try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            response = await client.get(
-                f"{settings.SCM_API_URL}/api/v1/package-kits/{sku}",
-                headers=service_headers("crm", ["packagekits:read"]),
-            )
-    except Exception as exc:
-        logger.warning("Gagal mengambil package kit %s dari SCM: %s", sku, exc)
-        return []
-    if response.status_code != 200:
-        logger.warning("SCM menolak package kit %s dengan HTTP %s", sku, response.status_code)
-        return []
-    items = response.json().get("items") or []
-    return [
-        {"item_sku": item["item_sku"], "qty": int(item["qty"]), "unit": item["unit"]}
-        for item in items
-        if item.get("item_sku") and item.get("qty") is not None and item.get("unit")
-    ]
-
-
-async def _create_installation_ticket(
-    db: Session, order: Order, subscription: Subscription, cust: Customer
-) -> Optional[dict]:
-    """Buat tiket INSTALLATION untuk langganan yang baru dibayar; None bila sudah ada."""
-    existing = (
-        db.query(Ticket)
-        .filter(Ticket.subscription_id == subscription.id, Ticket.ticket_type == "INSTALLATION")
-        .first()
-    )
-    if existing:
-        return None
-
-    addr = _address_for(db, subscription, cust.id)
-    required_items = await _fetch_required_items(subscription.sku)
-    ticket = Ticket(
-        ticket_code=_next_ticket_code(db),
-        customer_id=cust.id,
-        subscription_id=subscription.id,
-        ticket_type="INSTALLATION",
-        priority="P2",
-        subject=f"Pemasangan {subscription.sku}"[:160],
-        description=f"Tiket pemasangan otomatis untuk {order.order_no}",
-        status="OPEN",
-        photo_count=0,
-        materials_status="NOT_REQUESTED",
-    )
-    db.add(ticket)
-    db.flush()
-
-    payload = {
-        "ticket_code": ticket.ticket_code,
-        "type": "INSTALLATION",
-        "order_no": order.order_no,
-        "subscription_code": subscription.subscription_code,
-        "customer_code": cust.customer_code,
-        "install_address": _address_payload(addr),
-        "recipient": _recipient_payload(cust),
-        "required_items": required_items,
-    }
-    _enqueue_event(db, "ticket.created", ticket.ticket_code, payload)
-    return payload
-
-
-def _apply_materials_status(db: Session, data: dict, status: str) -> None:
-    ticket = db.query(Ticket).filter_by(ticket_code=data.get("ticket_code")).first()
-    if not ticket:
-        return
-    if data.get("stock_request_no"):
-        ticket.stock_request_no = data["stock_request_no"]
-    if data.get("purchase_request_no"):
-        ticket.purchase_request_no = data["purchase_request_no"]
-    ticket.materials_status = status
-
-
-async def _ticket_detail_payload(db: Session, ticket: Ticket) -> dict:
-    subscription = _subscription_of(db, ticket)
-    customer = db.query(Customer).filter_by(id=ticket.customer_id).first()
-    addr = _address_for(db, subscription, ticket.customer_id)
-    required_items = await _fetch_required_items(subscription.sku) if subscription else []
-    photos = [
-        f"uploads/{ticket.ticket_code}/{index}.jpg"
-        for index in range(1, (ticket.photo_count or 0) + 1)
-    ]
-    payload = {
-        "ticket_code": ticket.ticket_code,
-        "type": ticket.ticket_type,
-        "status": ticket.status,
-        "installation_label": _installation_label(ticket.status),
-        "subscription_code": subscription.subscription_code if subscription else "",
-        "customer_name": customer.full_name if customer else "",
-        "city_code": addr.city_code if addr else "",
-        "technician_employee_id": ticket.assigned_technician_id,
-        "materials_status": ticket.materials_status or "NOT_REQUESTED",
-        "recipient": _recipient_payload(customer),
-        "install_address": _address_payload(addr),
-        "required_items": required_items,
-        "issued_items": [],
-        "photos": photos,
-    }
-    site_profile = _load_site_profile(ticket)
-    if site_profile is not None:
-        payload["site_profile"] = site_profile
-    return payload
-
-
-async def _create_order_workflow(
-    db: Session,
-    cust: Customer,
-    install_address: str,
-    city_code: str,
-    postal_code: str,
-    sku: str,
-    referral_code: Optional[str],
-) -> dict:
-    product = db.query(CatalogProduct).filter_by(sku=sku, is_active=True).first()
-    if not product:
-        raise HTTPException(status_code=404, detail=f"SKU {sku} tidak ditemukan")
-
-    addr_code = _next_address_code(db)
-    addr = CustomerInstallAddress(
-        address_code=addr_code,
-        customer_id=cust.id,
-        label=f"Alamat {city_code} #{addr_code[-3:]}",
-        install_address=install_address.strip(),
-        city_code=city_code,
-        postal_code=postal_code.strip(),
-    )
-    db.add(addr)
-    db.flush()
-
-    order_status = "SUBMITTED"
-
-    install_fee = 150000 if product.business_line == "HOME" else 0
-    subtotal = int(product.unit_price) + install_fee
-    order_no = _next_order_no(db)
-
-    sales_emp_id = None
-    cleaned_ref = referral_code.strip() if referral_code and referral_code.strip() else None
-    if cleaned_ref:
-        try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
-                ref_res = await client.get(f"{settings.HRM_API_URL}/api/v1/referrals/{cleaned_ref}")
-                if ref_res.status_code == 200:
-                    sales_emp_id = ref_res.json().get("employee_code")
-        except Exception:
-            pass
-
-    order = Order(
-        order_no=order_no,
-        customer_id=cust.id,
-        install_address_id=addr.id,
-        sku=product.sku,
-        business_line=product.business_line,
-        sales_employee_id=sales_emp_id,
-        referral_code=cleaned_ref,
-        subtotal=subtotal,
-        status=order_status,
-    )
-    db.add(order)
-    db.flush()
-
-    sub_code = _next_subscription_code(db)
-    db.add(Subscription(
-        subscription_code=sub_code,
-        order_id=order.id,
-        customer_id=cust.id,
-        install_address_id=addr.id,
-        sku=product.sku,
-        monthly_price=int(product.unit_price),
-        status="PENDING",
-    ))
-    db.flush()
-
-    wo_code = _next_wo_code(db)
-    wo = WorkOrder(
-        work_order_code=wo_code,
-        order_id=order.id,
-        install_address_id=addr.id,
-        installation_status="PENDING_ASSIGNMENT",
-        scheduled_date=date.today(),
-    )
-    db.add(wo)
-
-    items = [
-        {
-            "sku": product.sku,
-            "qty": 1,
-            "unit_price": int(product.unit_price),
-            "discount": 0,
-        }
-    ]
-    if install_fee:
-        items.append({
-            "sku": "SVC-INST-H" if product.business_line == "HOME" else "SVC-INST-B",
-            "qty": 1,
-            "unit_price": install_fee,
-            "discount": 0,
-        })
-
-    invoice_payload = {
-        "order_no": order_no,
-        "subscription_code": sub_code,
-        "customer_code": cust.customer_code,
-        "business_line": product.business_line,
-        "payer": _recipient_payload(cust),
-        "recipient": _recipient_payload(cust),
-        "install_address": _address_payload(addr),
-        "items": items,
-        "subtotal": subtotal,
-        "monthly_price": int(product.unit_price),
-        "currency": "IDR",
-    }
-    if cleaned_ref:
-        invoice_payload["referral_code"] = cleaned_ref
-    if sales_emp_id:
-        invoice_payload["sales_employee_id"] = sales_emp_id
-    _enqueue_event(db, "invoice.requested", order_no, invoice_payload)
-
-    referral_payload = None
-    if cleaned_ref and sales_emp_id:
-        referral_payload = {
-            "referral_code": cleaned_ref,
-            "order_no": order_no,
-            "subscription_code": sub_code,
-            "customer_code": cust.customer_code,
-            "sku": product.sku,
-            "sales_employee_id": sales_emp_id,
-        }
-        _enqueue_event(db, "referral.used", order_no, referral_payload)
-    db.commit()
-
-    await publish_event("invoice.requested", "crm", order_no, invoice_payload)
-    if referral_payload:
-        await publish_event("referral.used", "crm", order_no, referral_payload)
-
-    return {
-        "order_no": order_no,
-        "subscription_code": sub_code,
-        "customer_code": cust.customer_code,
-        "work_order_code": wo_code,
-        "status": order_status,
-        "subtotal": subtotal,
-        "tax_amount": round(subtotal * settings.PPN_RATE),
-        "estimated_total_with_ppn": round(subtotal * (1 + settings.PPN_RATE)),
-    }
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -582,7 +253,6 @@ def list_catalog(business_line: Optional[str] = None, db: Session = Depends(get_
     q = db.query(CatalogProduct).filter(CatalogProduct.is_active == True)
     if business_line:
         q = q.filter(CatalogProduct.business_line == business_line.upper())
-    items = q.all()
     return [
         {
             "sku": p.sku,
@@ -593,7 +263,7 @@ def list_catalog(business_line: Optional[str] = None, db: Session = Depends(get_
             "description": p.description,
             "speed_label": p.speed_label,
         }
-        for p in items
+        for p in q.all()
     ]
 
 
@@ -693,68 +363,853 @@ def get_me(user: dict = Depends(get_current_user)):
 
 
 @app.post("/api/v1/orders", status_code=201)
-async def create_authenticated_order(
-    body: AuthenticatedOrderRequest,
-    user: dict = Depends(require_roles("CUSTOMER", *CRM_STAFF_ROLES)),
+async def create_order(
+    body: OrderCreateRequest,
+    user: dict = Depends(require_roles("CUSTOMER")),
     db: Session = Depends(get_db),
 ):
-    if user.get("role") == "CUSTOMER":
-        cust = db.query(Customer).filter_by(customer_code=user.get("sub")).first()
-    else:
-        target_code = body.customer_code or "CUS-000456"
-        cust = db.query(Customer).filter_by(customer_code=target_code).first() or db.query(Customer).first()
+    cust = db.query(Customer).filter_by(customer_code=user.get("sub")).first()
     if not cust:
         raise HTTPException(status_code=404, detail="Profil pelanggan tidak ditemukan")
 
-    return await _create_order_workflow(
-        db=db,
-        cust=cust,
-        install_address=body.install_address,
-        city_code=body.city_code,
-        postal_code=body.postal_code,
-        sku=body.sku,
-        referral_code=body.referral_code,
+    product = db.query(CatalogProduct).filter_by(sku=body.sku, is_active=True).first()
+    if not product:
+        raise HTTPException(status_code=404, detail=f"SKU {body.sku} tidak ditemukan")
+
+    postal = body.install_address.postal_code.strip()
+    if product.business_line in ("HOME", "B2B"):
+        area = db.query(CoverageArea).filter_by(postal_code=postal, is_covered=True).first()
+        if not area:
+            raise HTTPException(status_code=409, detail=f"Kode pos {postal} belum tercakup layanan fiber")
+
+    order_no = _next_order_no(db)
+    cleaned_ref = body.referral_code.strip() if body.referral_code and body.referral_code.strip() else None
+    sales_emp_id = await _validate_referral(cleaned_ref, order_no) if cleaned_ref else None
+
+    addr_code = _next_address_code(db)
+    addr = CustomerInstallAddress(
+        address_code=addr_code,
+        customer_id=cust.id,
+        label=f"Alamat {body.install_address.city_code} #{addr_code[-3:]}",
+        install_address=body.install_address.address.strip(),
+        city_code=body.install_address.city_code,
+        postal_code=postal,
+    )
+    db.add(addr)
+    db.flush()
+
+    install_fee = 150000 if product.business_line == "HOME" else 0
+    subtotal = int(product.unit_price) + install_fee
+
+    order = Order(
+        order_no=order_no,
+        customer_id=cust.id,
+        install_address_id=addr.id,
+        sku=product.sku,
+        business_line=product.business_line,
+        sales_employee_id=sales_emp_id,
+        referral_code=cleaned_ref,
+        subtotal=subtotal,
+        status="SUBMITTED",
+    )
+    db.add(order)
+    db.flush()
+
+    sub_code = _next_subscription_code(db)
+    sub = Subscription(
+        subscription_code=sub_code,
+        order_id=order.id,
+        customer_id=cust.id,
+        install_address_id=addr.id,
+        sku=product.sku,
+        monthly_price=int(product.unit_price),
+        recipient_name=body.recipient.name.strip(),
+        recipient_whatsapp=body.recipient.whatsapp.strip(),
+        recipient_email=body.recipient.email.strip() if body.recipient.email else None,
+        status="PENDING",
+    )
+    db.add(sub)
+
+    items = [{"sku": product.sku, "qty": 1, "unit_price": int(product.unit_price), "discount": 0}]
+    if install_fee > 0:
+        items.append({"sku": "SVC-INST-H", "qty": 1, "unit_price": install_fee, "discount": 0})
+
+    enqueue_event(
+        db,
+        OutboxEvent,
+        "invoice.requested",
+        order_no,
+        {
+            "order_no": order_no,
+            "subscription_code": sub_code,
+            "customer_code": cust.customer_code,
+            "business_line": product.business_line,
+            "payer": {
+                "name": cust.full_name,
+                "whatsapp": cust.whatsapp_number,
+                "email": cust.email,
+            },
+            "recipient": {
+                "name": sub.recipient_name,
+                "whatsapp": sub.recipient_whatsapp,
+                "email": sub.recipient_email,
+            },
+            "install_address": {
+                "address_code": addr.address_code,
+                "address": addr.install_address,
+                "city_code": addr.city_code,
+                "postal_code": addr.postal_code,
+            },
+            "items": items,
+            "subtotal": subtotal,
+            "monthly_price": int(product.unit_price),
+            "currency": "IDR",
+            "referral_code": cleaned_ref,
+            "sales_employee_id": sales_emp_id,
+        },
+        source="crm",
     )
 
+    if cleaned_ref and sales_emp_id:
+        enqueue_event(
+            db,
+            OutboxEvent,
+            "referral.used",
+            order_no,
+            {
+                "referral_code": cleaned_ref,
+                "order_no": order_no,
+                "subscription_code": sub_code,
+                "customer_code": cust.customer_code,
+                "sku": product.sku,
+                "sales_employee_id": sales_emp_id,
+            },
+            source="crm",
+        )
 
-@app.post("/api/v1/public/orders", status_code=201)
-async def create_public_order(
-    body: PublicOrderRequest,
-    user: dict = Depends(require_roles("CUSTOMER", *CRM_STAFF_ROLES)),
+    db.commit()
+    return {
+        "order_no": order_no,
+        "subscription_code": sub_code,
+        "status": "SUBMITTED",
+        "subtotal": subtotal,
+        "tax_amount": round(subtotal * settings.PPN_RATE),
+        "estimated_total_with_ppn": round(subtotal * (1 + settings.PPN_RATE)),
+    }
+
+
+@app.get("/api/v1/orders/{order_no}")
+def get_order_for_service(
+    order_no: str,
+    _svc: dict = Depends(require_service("orders:read")),
     db: Session = Depends(get_db),
 ):
-    if user.get("role") == "CUSTOMER":
-        cust = db.query(Customer).filter_by(customer_code=user.get("sub")).first()
-    elif body.email:
-        email = body.email.strip().lower()
-        cust = db.query(Customer).filter_by(email=email).first()
-        if not cust:
-            cust = Customer(
-                customer_code=_next_customer_code(db),
-                full_name=(body.full_name or "Pelanggan TelcoNusa").strip(),
-                email=email,
-                whatsapp_number=(body.whatsapp_number or "-").strip(),
-                nik_or_npwp=None,
-                password_hash=hash_password("telconusa123"),
-                segment="INDIVIDUAL",
+    order = db.query(Order).filter_by(order_no=order_no).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order tidak ditemukan")
+    cust = db.query(Customer).filter_by(id=order.customer_id).first()
+    sub = db.query(Subscription).filter_by(order_id=order.id).first()
+    return {
+        "order_no": order.order_no,
+        "customer_code": cust.customer_code if cust else "",
+        "subscription_code": sub.subscription_code if sub else "",
+        "status": order.status,
+        "sku": order.sku,
+        "business_line": order.business_line,
+        "subtotal": order.subtotal,
+    }
+
+
+@app.get("/api/v1/portal/me")
+async def get_customer_portal(
+    user: dict = Depends(require_roles("CUSTOMER")),
+    db: Session = Depends(get_db),
+):
+    cust = db.query(Customer).filter_by(customer_code=user.get("sub")).first()
+    if not cust:
+        raise HTTPException(status_code=404, detail="Profil pelanggan tidak ditemukan")
+
+    addresses = {a.id: a for a in db.query(CustomerInstallAddress).filter_by(customer_id=cust.id).all()}
+    orders = db.query(Order).filter_by(customer_id=cust.id).order_by(Order.created_at.desc()).all()
+    subs = db.query(Subscription).filter_by(customer_id=cust.id).all()
+    tickets = db.query(Ticket).filter_by(customer_id=cust.id).order_by(Ticket.created_at.desc()).all()
+    ratings = {r.ticket_id: r for r in db.query(TechnicianRating).filter_by(customer_id=cust.id).all()}
+
+    ticket_by_sub: dict[str, Ticket] = {}
+    for t in tickets:
+        if t.subscription_id and t.subscription_id not in ticket_by_sub:
+            ticket_by_sub[t.subscription_id] = t
+
+    invoices: list[dict] = []
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            r = await client.get(
+                f"{settings.FINANCE_API_URL}/api/v1/customers/{cust.customer_code}/invoices",
+                headers=service_headers("crm", ["invoices:read"], correlation_id=cust.customer_code),
             )
-            db.add(cust)
-            db.flush()
+            if r.status_code == 200:
+                invoices = r.json()
+    except httpx.HTTPError:
+        pass
+
+    return {
+        "customer": {
+            "customer_code": cust.customer_code,
+            "full_name": cust.full_name,
+            "email": cust.email,
+            "whatsapp_number": cust.whatsapp_number,
+        },
+        "subscriptions": [
+            {
+                "subscription_code": s.subscription_code,
+                "sku": s.sku,
+                "status": s.status,
+                "monthly_price": s.monthly_price,
+                "installation_label": "Selesai"
+                if s.status == "ACTIVE"
+                else _installation_label(ticket_by_sub[s.id].status if s.id in ticket_by_sub else None),
+                "recipient_name": s.recipient_name or cust.full_name,
+                "install_address": addresses[s.install_address_id].install_address if s.install_address_id in addresses else "-",
+            }
+            for s in subs
+        ],
+        "orders": [
+            {
+                "order_no": o.order_no,
+                "sku": o.sku,
+                "status": o.status,
+                "subtotal": o.subtotal,
+            }
+            for o in orders
+        ],
+        "tickets": [
+            {
+                "ticket_code": t.ticket_code,
+                "type": t.type,
+                "status": t.status,
+                "installation_label": _installation_label(t.status),
+                "materials_status": t.materials_status,
+                "technician_employee_id": t.technician_employee_id,
+                "technician_name": t.technician_employee_id or "",
+                "rating_score": ratings[t.id].rating_score if t.id in ratings else None,
+            }
+            for t in tickets
+        ],
+        "invoices": invoices,
+    }
+
+
+@app.post("/api/v1/tickets", status_code=201)
+async def create_ticket(
+    body: TicketCreateRequest,
+    user: dict = Depends(require_roles("CUSTOMER", "CS_AGENT", "CRM_MANAGER")),
+    db: Session = Depends(get_db),
+):
+    sub = None
+    if body.subscription_code:
+        sub = db.query(Subscription).filter_by(subscription_code=body.subscription_code).first()
+        if not sub:
+            raise HTTPException(status_code=404, detail="Langganan tidak ditemukan")
+        cust = db.query(Customer).filter_by(id=sub.customer_id).first()
+        if not cust:
+            raise HTTPException(status_code=404, detail="Pelanggan tidak ditemukan")
+        if user.get("role") == "CUSTOMER" and cust.customer_code != user.get("sub"):
+            raise HTTPException(status_code=403, detail="Anda tidak berhak membuat tiket untuk langganan ini")
     else:
-        cust = db.query(Customer).filter_by(customer_code="CUS-000456").first() or db.query(Customer).first()
+        if user.get("role") != "CUSTOMER":
+            raise HTTPException(status_code=422, detail="subscription_code wajib diisi oleh staf")
+        cust = db.query(Customer).filter_by(customer_code=user.get("sub")).first()
+        if not cust:
+            raise HTTPException(status_code=404, detail="Pelanggan tidak ditemukan")
+        sub = db.query(Subscription).filter_by(customer_id=cust.id).first()
 
-    if not cust:
-        raise HTTPException(status_code=404, detail="Profil pelanggan tidak ditemukan")
+    t_code = _next_ticket_code(db)
+    required_items = await _fetch_package_kit(sub.sku, t_code) if (body.type == "MAINTENANCE" and sub) else []
+    addr = db.query(CustomerInstallAddress).filter_by(id=sub.install_address_id).first() if (sub and sub.install_address_id) else None
 
-    return await _create_order_workflow(
-        db=db,
-        cust=cust,
-        install_address=body.install_address,
-        city_code=body.city_code,
-        postal_code=body.postal_code,
-        sku=body.sku,
-        referral_code=body.referral_code,
+    t = Ticket(
+        ticket_code=t_code,
+        customer_id=cust.id,
+        subscription_id=sub.id if sub else None,
+        install_address_id=sub.install_address_id if sub else None,
+        type=body.type,
+        priority=body.priority or "P2",
+        subject=body.subject.strip()[:160],
+        description=body.description.strip(),
+        status="OPEN",
+        materials_status="REQUESTED" if required_items else "NOT_REQUESTED",
+        required_items_json=json.dumps(required_items),
     )
+    db.add(t)
+
+    enqueue_event(
+        db,
+        OutboxEvent,
+        "ticket.created",
+        t_code,
+        {
+            "ticket_code": t_code,
+            "type": body.type,
+            "subscription_code": sub.subscription_code if sub else "",
+            "customer_code": cust.customer_code,
+            "install_address": {
+                "address_code": addr.address_code if addr else "",
+                "address": addr.install_address if addr else "",
+                "city_code": addr.city_code if addr else "BDG",
+                "postal_code": addr.postal_code if addr else "",
+            },
+            "recipient": {
+                "name": (sub.recipient_name if sub and sub.recipient_name else cust.full_name),
+                "whatsapp": (sub.recipient_whatsapp if sub and sub.recipient_whatsapp else cust.whatsapp_number),
+                "email": (sub.recipient_email if sub else cust.email),
+            },
+            "required_items": required_items,
+        },
+        source="crm",
+    )
+    db.commit()
+    return {"ticket_code": t.ticket_code, "status": t.status, "type": t.type}
+
+
+@app.get("/api/v1/tickets")
+def list_tickets(
+    status: Optional[str] = None,
+    _user: dict = Depends(require_roles("DIRECTOR", "CRM_MANAGER", "CS_AGENT")),
+    db: Session = Depends(get_db),
+):
+    q = db.query(Ticket).order_by(Ticket.created_at.desc())
+    if status:
+        q = q.filter(Ticket.status == status)
+    tickets = q.all()
+    customers = {c.id: c for c in db.query(Customer).all()}
+    subs = {s.id: s for s in db.query(Subscription).all()}
+    addrs = {a.id: a for a in db.query(CustomerInstallAddress).all()}
+
+    return [
+        {
+            "ticket_code": t.ticket_code,
+            "type": t.type,
+            "status": t.status,
+            "installation_label": _installation_label(t.status),
+            "subscription_code": subs[t.subscription_id].subscription_code if t.subscription_id in subs else "-",
+            "customer_name": customers[t.customer_id].full_name if t.customer_id in customers else "-",
+            "city_code": addrs[t.install_address_id].city_code if t.install_address_id in addrs else "BDG",
+            "technician_employee_id": t.technician_employee_id,
+            "materials_status": t.materials_status,
+        }
+        for t in tickets
+    ]
+
+
+@app.get("/api/v1/tickets/{ticket_code}")
+def get_ticket_detail(
+    ticket_code: str,
+    user: dict = Depends(require_roles("CUSTOMER", "CS_AGENT", "CRM_MANAGER", "TECHNICIAN", "DIRECTOR")),
+    db: Session = Depends(get_db),
+):
+    t = db.query(Ticket).filter_by(ticket_code=ticket_code).first()
+    if not t:
+        raise HTTPException(status_code=404, detail="Tiket tidak ditemukan")
+    cust = db.query(Customer).filter_by(id=t.customer_id).first()
+    if user.get("role") == "CUSTOMER" and (not cust or cust.customer_code != user.get("sub")):
+        raise HTTPException(status_code=403, detail="Anda tidak berhak mengakses tiket ini")
+    if user.get("role") == "TECHNICIAN" and t.technician_employee_id != user.get("sub"):
+        raise HTTPException(status_code=403, detail="Tiket ini bukan tugas Anda")
+
+    sub = db.query(Subscription).filter_by(id=t.subscription_id).first() if t.subscription_id else None
+    addr = db.query(CustomerInstallAddress).filter_by(id=t.install_address_id).first() if t.install_address_id else None
+    sp = db.query(SiteProfile).filter_by(subscription_id=sub.id).first() if sub else None
+
+    res: dict[str, Any] = {
+        "ticket_code": t.ticket_code,
+        "type": t.type,
+        "status": t.status,
+        "installation_label": _installation_label(t.status),
+        "subscription_code": sub.subscription_code if sub else "-",
+        "customer_name": cust.full_name if cust else "-",
+        "city_code": addr.city_code if addr else "BDG",
+        "technician_employee_id": t.technician_employee_id,
+        "materials_status": t.materials_status,
+        "recipient": {
+            "name": (sub.recipient_name if sub and sub.recipient_name else (cust.full_name if cust else "-")),
+            "whatsapp": (sub.recipient_whatsapp if sub and sub.recipient_whatsapp else (cust.whatsapp_number if cust else "-")),
+            "email": (sub.recipient_email if sub else (cust.email if cust else None)),
+        },
+        "install_address": {
+            "address_code": addr.address_code if addr else "",
+            "address": addr.install_address if addr else "",
+            "city_code": addr.city_code if addr else "BDG",
+            "postal_code": addr.postal_code if addr else "",
+        },
+        "required_items": _load_json_list(t.required_items_json),
+        "issued_items": _load_json_list(t.issued_items_json),
+        "photos": _load_json_list(t.photos_json),
+    }
+    if sp:
+        res["site_profile"] = {
+            "latitude": float(sp.latitude),
+            "longitude": float(sp.longitude),
+            "ont_serial_number": sp.ont_serial_number,
+            "signal_dbm": float(sp.signal_dbm),
+            "speedtest_mbps": float(sp.speedtest_mbps),
+            "site_condition_notes": sp.site_condition_notes,
+        }
+    return res
+
+
+@app.get("/api/v1/technicians/available")
+async def list_available_technicians(
+    ticket_code: Optional[str] = None,
+    _user: dict = Depends(require_roles("CRM_MANAGER", "DIRECTOR")),
+    db: Session = Depends(get_db),
+):
+    city_filter = None
+    if ticket_code:
+        t = db.query(Ticket).filter_by(ticket_code=ticket_code).first()
+        if t and t.install_address_id:
+            addr = db.query(CustomerInstallAddress).filter_by(id=t.install_address_id).first()
+            if addr:
+                city_filter = addr.city_code
+
+    params: dict[str, str] = {"role": "TECHNICIAN"}
+    if city_filter:
+        params["city_code"] = city_filter
+
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            r = await client.get(
+                f"{settings.HRM_API_URL}/api/v1/employees/available",
+                params=params,
+                headers=service_headers("crm", ["employees:read"], correlation_id=ticket_code or "tech-list"),
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Gagal menghubungi HRM: {exc}") from exc
+    if r.status_code != 200:
+        raise HTTPException(status_code=502, detail="Gagal mengambil daftar teknisi dari HRM")
+
+    open_counts: dict[str, int] = {}
+    for row in db.query(Ticket).filter(Ticket.status.in_(("ASSIGNED", "IN_PROGRESS", "REOPENED"))).all():
+        if row.technician_employee_id:
+            open_counts[row.technician_employee_id] = open_counts.get(row.technician_employee_id, 0) + 1
+
+    techs = r.json()
+    return [
+        {
+            "employee_code": emp["employee_code"],
+            "full_name": emp["full_name"],
+            "city_code": emp.get("city_code", "BDG"),
+            "shift_name": emp.get("shift_name", "MORNING"),
+            "open_tickets": open_counts.get(emp["employee_code"], 0),
+            "kpi_score": float(emp.get("kpi_score", 0.0)),
+        }
+        for emp in techs
+    ]
+
+
+@app.post("/api/v1/tickets/{ticket_code}/assign")
+def assign_ticket(
+    ticket_code: str,
+    body: TicketAssignRequest,
+    user: dict = Depends(require_roles("CRM_MANAGER", "DIRECTOR")),
+    db: Session = Depends(get_db),
+):
+    t = db.query(Ticket).filter_by(ticket_code=ticket_code).first()
+    if not t:
+        raise HTTPException(status_code=404, detail="Tiket tidak ditemukan")
+
+    MACHINES["TICKET"].assert_transition(t.status, "ASSIGNED")
+    t.status = "ASSIGNED"
+    t.technician_employee_id = body.technician_employee_id
+    t.assigned_by = user.get("sub")
+    t.assigned_at = _now_wib_dt()
+
+    sub = db.query(Subscription).filter_by(id=t.subscription_id).first() if t.subscription_id else None
+    addr = db.query(CustomerInstallAddress).filter_by(id=t.install_address_id).first() if t.install_address_id else None
+
+    enqueue_event(
+        db,
+        OutboxEvent,
+        "ticket.assigned",
+        t.ticket_code,
+        {
+            "ticket_code": t.ticket_code,
+            "subscription_code": sub.subscription_code if sub else "",
+            "technician_employee_id": body.technician_employee_id,
+            "assigned_by": user.get("sub"),
+            "city_code": addr.city_code if addr else "BDG",
+            "assigned_at": now_wib_iso(),
+        },
+        source="crm",
+    )
+    db.commit()
+    return {
+        "ticket_code": t.ticket_code,
+        "status": t.status,
+        "technician_employee_id": t.technician_employee_id,
+    }
+
+
+@app.get("/api/v1/technician/tickets")
+def list_technician_tickets(
+    user: dict = Depends(require_roles("TECHNICIAN")),
+    db: Session = Depends(get_db),
+):
+    emp_code = user.get("sub")
+    tickets = db.query(Ticket).filter_by(technician_employee_id=emp_code).order_by(Ticket.created_at.desc()).all()
+    subs = {s.id: s for s in db.query(Subscription).all()}
+    addrs = {a.id: a for a in db.query(CustomerInstallAddress).all()}
+    custs = {c.id: c for c in db.query(Customer).all()}
+
+    result = []
+    for t in tickets:
+        sub = subs.get(t.subscription_id) if t.subscription_id else None
+        addr = addrs.get(t.install_address_id) if t.install_address_id else None
+        cust = custs.get(t.customer_id)
+        result.append({
+            "ticket_code": t.ticket_code,
+            "type": t.type,
+            "status": t.status,
+            "recipient_name": (sub.recipient_name if sub and sub.recipient_name else (cust.full_name if cust else "-")),
+            "install_address": {
+                "address_code": addr.address_code if addr else "",
+                "address": addr.install_address if addr else "",
+                "city_code": addr.city_code if addr else "BDG",
+                "postal_code": addr.postal_code if addr else "",
+            },
+            "materials_status": t.materials_status,
+            "required_items": _load_json_list(t.required_items_json),
+            "issued_items": _load_json_list(t.issued_items_json),
+            "photos": _load_json_list(t.photos_json),
+            "items_reported": t.items_reported,
+        })
+    return result
+
+
+@app.post("/api/v1/tickets/{ticket_code}/start")
+def start_ticket(
+    ticket_code: str,
+    user: dict = Depends(require_roles("TECHNICIAN")),
+    db: Session = Depends(get_db),
+):
+    t = db.query(Ticket).filter_by(ticket_code=ticket_code).first()
+    if not t:
+        raise HTTPException(status_code=404, detail="Tiket tidak ditemukan")
+    if t.technician_employee_id != user.get("sub"):
+        raise HTTPException(status_code=403, detail="Tiket ini bukan tugas Anda")
+
+    MACHINES["TICKET"].assert_transition(t.status, "IN_PROGRESS")
+    t.status = "IN_PROGRESS"
+    db.commit()
+    return {"ticket_code": t.ticket_code, "status": t.status}
+
+
+@app.post("/api/v1/tickets/{ticket_code}/photos", status_code=201)
+async def upload_ticket_photo(
+    ticket_code: str,
+    file: UploadFile = File(...),
+    user: dict = Depends(require_roles("TECHNICIAN")),
+    db: Session = Depends(get_db),
+):
+    t = db.query(Ticket).filter_by(ticket_code=ticket_code).first()
+    if not t:
+        raise HTTPException(status_code=404, detail="Tiket tidak ditemukan")
+    if t.technician_employee_id != user.get("sub"):
+        raise HTTPException(status_code=403, detail="Tiket ini bukan tugas Anda")
+
+    photos = _load_json_list(t.photos_json)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(file.filename or "photo.jpg").name)
+    ticket_dir = UPLOAD_ROOT / t.ticket_code
+    ticket_dir.mkdir(parents=True, exist_ok=True)
+    idx = len(photos) + 1
+    dest = ticket_dir / f"{idx}_{safe_name}"
+    dest.write_bytes(await file.read())
+
+    rel_path = f"uploads/{t.ticket_code}/{idx}_{safe_name}"
+    photos.append(rel_path)
+    t.photos_json = json.dumps(photos)
+    db.commit()
+    return {"photo_path": rel_path, "photo_count": len(photos)}
+
+
+@app.post("/api/v1/tickets/{ticket_code}/items-report")
+def report_ticket_items(
+    ticket_code: str,
+    body: TicketItemsReportRequest,
+    user: dict = Depends(require_roles("TECHNICIAN")),
+    db: Session = Depends(get_db),
+):
+    t = db.query(Ticket).filter_by(ticket_code=ticket_code).first()
+    if not t:
+        raise HTTPException(status_code=404, detail="Tiket tidak ditemukan")
+    if t.technician_employee_id != user.get("sub"):
+        raise HTTPException(status_code=403, detail="Tiket ini bukan tugas Anda")
+
+    t.items_reported = True
+    lines_payload = []
+    for line in body.lines:
+        entry: dict[str, Any] = {
+            "item_sku": line.item_sku,
+            "used": line.used,
+            "returned": line.returned,
+        }
+        if line.serial_numbers_installed:
+            entry["serial_numbers_installed"] = line.serial_numbers_installed
+        lines_payload.append(entry)
+
+    enqueue_event(
+        db,
+        OutboxEvent,
+        "ticket.items_reported",
+        t.ticket_code,
+        {
+            "ticket_code": t.ticket_code,
+            "stock_request_no": t.stock_request_no or "",
+            "reported_by": user.get("sub"),
+            "lines": lines_payload,
+            "reported_at": now_wib_iso(),
+        },
+        source="crm",
+    )
+    db.commit()
+    return {"ticket_code": t.ticket_code, "reported": True}
+
+
+@app.post("/api/v1/tickets/{ticket_code}/resolve")
+def resolve_ticket(
+    ticket_code: str,
+    body: TicketResolveRequest,
+    user: dict = Depends(require_roles("TECHNICIAN")),
+    db: Session = Depends(get_db),
+):
+    t = db.query(Ticket).filter_by(ticket_code=ticket_code).first()
+    if not t:
+        raise HTTPException(status_code=404, detail="Tiket tidak ditemukan")
+    if t.technician_employee_id != user.get("sub"):
+        raise HTTPException(status_code=403, detail="Tiket ini bukan tugas Anda")
+
+    photos = _load_json_list(t.photos_json)
+    if len(photos) < 1:
+        raise HTTPException(status_code=409, detail="Minimal 1 foto bukti pengerjaan wajib diunggah sebelum resolve")
+
+    if t.order_id:
+        order = db.query(Order).filter_by(id=t.order_id).first()
+        if not order or order.status != "PAID":
+            raise HTTPException(status_code=409, detail="Order belum berstatus PAID")
+
+    MACHINES["TICKET"].assert_transition(t.status, "RESOLVED")
+    t.status = "RESOLVED"
+    t.resolution_notes = body.resolution_notes
+    t.resolved_at = _now_wib_dt()
+    resolved_iso = now_wib_iso()
+
+    sp_in = body.site_profile
+    sub = db.query(Subscription).filter_by(id=t.subscription_id).first() if t.subscription_id else None
+    if t.install_address_id:
+        addr = db.query(CustomerInstallAddress).filter_by(id=t.install_address_id).first()
+        if addr:
+            addr.latitude = sp_in.latitude
+            addr.longitude = sp_in.longitude
+            addr.site_condition_notes = sp_in.site_condition_notes
+
+    if sub:
+        existing_sp = db.query(SiteProfile).filter_by(subscription_id=sub.id).first()
+        if existing_sp:
+            existing_sp.latitude = sp_in.latitude
+            existing_sp.longitude = sp_in.longitude
+            existing_sp.ont_serial_number = sp_in.ont_serial_number
+            existing_sp.signal_dbm = sp_in.signal_dbm
+            existing_sp.speedtest_mbps = sp_in.speedtest_mbps
+            existing_sp.site_condition_notes = sp_in.site_condition_notes
+            existing_sp.recorded_by = user.get("sub")
+            existing_sp.recorded_at = resolved_iso
+        else:
+            db.add(SiteProfile(
+                subscription_id=sub.id,
+                install_address_id=t.install_address_id,
+                latitude=sp_in.latitude,
+                longitude=sp_in.longitude,
+                ont_serial_number=sp_in.ont_serial_number,
+                signal_dbm=sp_in.signal_dbm,
+                speedtest_mbps=sp_in.speedtest_mbps,
+                site_condition_notes=sp_in.site_condition_notes,
+                recorded_by=user.get("sub"),
+                recorded_at=resolved_iso,
+            ))
+
+    sub_status = sub.status if sub else None
+    if t.type == "INSTALLATION" and sub:
+        MACHINES["SUBSCRIPTION"].assert_transition(sub.status, "ACTIVE")
+        sub.status = "ACTIVE"
+        sub.activated_at = _now_wib_dt()
+        sub_status = "ACTIVE"
+
+        order = db.query(Order).filter_by(id=t.order_id).first() if t.order_id else None
+        cust = db.query(Customer).filter_by(id=t.customer_id).first()
+        if order:
+            MACHINES["ORDER"].assert_transition(order.status, "COMPLETED")
+            order.status = "COMPLETED"
+            enqueue_event(
+                db,
+                OutboxEvent,
+                "subscription.activated",
+                order.order_no,
+                {
+                    "subscription_code": sub.subscription_code,
+                    "customer_code": cust.customer_code if cust else "",
+                    "order_no": order.order_no,
+                    "sku": sub.sku,
+                    "business_line": order.business_line,
+                    "monthly_price": sub.monthly_price,
+                    "activated_at": resolved_iso,
+                    "referral_code": order.referral_code,
+                },
+                source="crm",
+            )
+
+    enqueue_event(
+        db,
+        OutboxEvent,
+        "ticket.resolved",
+        t.ticket_code,
+        {
+            "ticket_code": t.ticket_code,
+            "type": t.type,
+            "subscription_code": sub.subscription_code if sub else "",
+            "technician_employee_id": t.technician_employee_id,
+            "resolved_at": resolved_iso,
+            "photo_count": len(photos),
+        },
+        source="crm",
+    )
+    db.commit()
+
+    res: dict[str, Any] = {"ticket_code": t.ticket_code, "status": t.status}
+    if sub_status:
+        res["subscription_status"] = sub_status
+    return res
+
+
+@app.post("/api/v1/tickets/{ticket_code}/rating", status_code=201)
+def rate_technician(
+    ticket_code: str,
+    body: TicketRatingRequest,
+    user: dict = Depends(require_roles("CUSTOMER")),
+    db: Session = Depends(get_db),
+):
+    t = db.query(Ticket).filter_by(ticket_code=ticket_code).first()
+    if not t:
+        raise HTTPException(status_code=404, detail="Tiket tidak ditemukan")
+    cust = db.query(Customer).filter_by(customer_code=user.get("sub")).first()
+    if not cust or t.customer_id != cust.id:
+        raise HTTPException(status_code=403, detail="Anda tidak berhak memberi rating untuk tiket ini")
+    if t.status not in ("RESOLVED", "CLOSED"):
+        raise HTTPException(status_code=409, detail="Rating hanya dapat diberikan setelah tiket selesai")
+    if not t.technician_employee_id:
+        raise HTTPException(status_code=409, detail="Teknisi belum ditugaskan pada tiket ini")
+    if db.query(TechnicianRating).filter_by(ticket_id=t.id).first():
+        raise HTTPException(status_code=409, detail="Rating untuk tiket ini sudah diberikan")
+
+    db.add(TechnicianRating(
+        ticket_id=t.id,
+        customer_id=cust.id,
+        technician_employee_id=t.technician_employee_id,
+        rating_score=body.rating_score,
+        rating_comment=body.rating_comment,
+    ))
+    enqueue_event(
+        db,
+        OutboxEvent,
+        "technician.rated",
+        t.ticket_code,
+        {
+            "ticket_code": t.ticket_code,
+            "technician_employee_id": t.technician_employee_id,
+            "rating_score": body.rating_score,
+            "rating_comment": body.rating_comment,
+            "rated_at": now_wib_iso(),
+        },
+        source="crm",
+    )
+    db.commit()
+    return {"ticket_code": t.ticket_code, "rating_score": body.rating_score}
+
+
+@app.get("/api/v1/subscriptions/{subscription_code}/site-profile")
+def get_site_profile(
+    subscription_code: str,
+    _user: dict = Depends(require_roles("CRM_MANAGER", "CS_AGENT", "TECHNICIAN", "DIRECTOR")),
+    db: Session = Depends(get_db),
+):
+    sub = db.query(Subscription).filter_by(subscription_code=subscription_code).first()
+    if not sub:
+        raise HTTPException(status_code=404, detail="Langganan tidak ditemukan")
+    sp = db.query(SiteProfile).filter_by(subscription_id=sub.id).first()
+    if not sp:
+        raise HTTPException(status_code=404, detail="Profil lokasi belum tersedia")
+    addr = db.query(CustomerInstallAddress).filter_by(id=sub.install_address_id).first()
+    return {
+        "subscription_code": sub.subscription_code,
+        "install_address": {
+            "address_code": addr.address_code if addr else "",
+            "address": addr.install_address if addr else "",
+            "city_code": addr.city_code if addr else "BDG",
+            "postal_code": addr.postal_code if addr else "",
+        },
+        "latitude": float(sp.latitude),
+        "longitude": float(sp.longitude),
+        "ont_serial_number": sp.ont_serial_number,
+        "signal_dbm": float(sp.signal_dbm),
+        "speedtest_mbps": float(sp.speedtest_mbps),
+        "site_condition_notes": sp.site_condition_notes,
+        "recorded_by": sp.recorded_by,
+        "recorded_at": sp.recorded_at,
+    }
+
+
+@app.get("/api/v1/dashboard/summary")
+def crm_dashboard_summary(
+    _user: dict = Depends(require_roles(*CRM_STAFF_ROLES)),
+    db: Session = Depends(get_db),
+):
+    tickets = db.query(Ticket).order_by(Ticket.created_at.desc()).limit(25).all()
+    orders = db.query(Order).order_by(Order.created_at.desc()).limit(25).all()
+    ratings = db.query(TechnicianRating).all()
+    customers = {c.id: c for c in db.query(Customer).all()}
+    subs = {s.id: s for s in db.query(Subscription).all()}
+    addrs = {a.id: a for a in db.query(CustomerInstallAddress).all()}
+
+    return {
+        "kpis": {
+            "total_customers": db.query(Customer).count(),
+            "active_subscriptions": db.query(Subscription).filter_by(status="ACTIVE").count(),
+            "open_tickets": db.query(Ticket).filter(Ticket.status.notin_(("CLOSED", "CANCELLED"))).count(),
+            "avg_technician_rating": round(sum(r.rating_score for r in ratings) / len(ratings), 2) if ratings else 0.0,
+        },
+        "tickets": [
+            {
+                "ticket_code": t.ticket_code,
+                "type": t.type,
+                "status": t.status,
+                "installation_label": _installation_label(t.status),
+                "subscription_code": subs[t.subscription_id].subscription_code if t.subscription_id in subs else "-",
+                "customer_name": customers[t.customer_id].full_name if t.customer_id in customers else "-",
+                "city_code": addrs[t.install_address_id].city_code if t.install_address_id in addrs else "BDG",
+                "technician_employee_id": t.technician_employee_id,
+                "materials_status": t.materials_status,
+            }
+            for t in tickets
+        ],
+        "orders": [
+            {
+                "order_no": o.order_no,
+                "customer_name": customers[o.customer_id].full_name if o.customer_id in customers else "-",
+                "sku": o.sku,
+                "subtotal": o.subtotal,
+                "status": o.status,
+            }
+            for o in orders
+        ],
+    }
 
 
 @app.post("/api/v1/public/support", status_code=201)
@@ -764,12 +1219,11 @@ def create_public_support_ticket(body: PublicSupportRequest, db: Session = Depen
     if not cust:
         cust = Customer(
             customer_code=_next_customer_code(db),
-            full_name=body.full_name.strip(),
+            full_name=body.full_name.strip()[:120],
             email=email,
-            whatsapp_number=(body.whatsapp_number or "-").strip(),
-            nik_or_npwp=None,
-            password_hash=hash_password(uuid.uuid4().hex),
-            segment="PROSPECT",
+            whatsapp_number=(body.whatsapp_number or "-")[:20],
+            password_hash=hash_password(secrets.token_urlsafe(16)),
+            customer_type="PROSPECT",
         )
         db.add(cust)
         db.flush()
@@ -778,7 +1232,7 @@ def create_public_support_ticket(body: PublicSupportRequest, db: Session = Depen
     t = Ticket(
         ticket_code=t_code,
         customer_id=cust.id,
-        ticket_type="COMPLAINT",
+        type="COMPLAINT",
         priority=body.priority,
         subject=body.subject.strip()[:160],
         description=body.description.strip(),
@@ -795,949 +1249,132 @@ def create_public_support_ticket(body: PublicSupportRequest, db: Session = Depen
     }
 
 
-@app.get("/api/v1/portal/me")
-async def get_customer_portal(
-    user: dict = Depends(require_roles("CUSTOMER", "CRM_MANAGER", "DIRECTOR")),
-    db: Session = Depends(get_db),
-):
-    if user.get("role") == "CUSTOMER":
-        cust = db.query(Customer).filter_by(customer_code=user.get("sub")).first()
-    else:
-        cust = db.query(Customer).filter_by(customer_code="CUS-000456").first() or db.query(Customer).first()
-    if not cust:
-        raise HTTPException(status_code=404, detail="Profil pelanggan tidak ditemukan")
-
-    addresses = db.query(CustomerInstallAddress).filter_by(customer_id=cust.id).all()
-    addr_map = {a.id: a for a in addresses}
-    orders = db.query(Order).filter_by(customer_id=cust.id).order_by(Order.created_at.desc()).all()
-    order_ids = [o.id for o in orders]
-    order_map = {o.id: o for o in orders}
-    subs = db.query(Subscription).filter_by(customer_id=cust.id).all()
-    wos = db.query(WorkOrder).filter(WorkOrder.order_id.in_(order_ids)).order_by(WorkOrder.created_at.desc()).all() if order_ids else []
-    tickets = db.query(Ticket).filter_by(customer_id=cust.id).order_by(Ticket.created_at.desc()).all()
-    ratings = {r.work_order_id: r for r in db.query(TechnicianRating).filter_by(customer_id=cust.id).all()}
-
-    invoices: list[dict] = []
-    try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            r = await client.get(
-                f"{settings.FINANCE_API_URL}/api/v1/internal/invoices-by-customer/{cust.customer_code}",
-                headers={"X-TelcoNusa-Service-Key": settings.HMAC_WEBHOOK_SECRET},
-            )
-            if r.status_code == 200:
-                invoices = r.json()
-    except Exception:
-        pass
-
-    return {
-        "customer": {
-            "customer_code": cust.customer_code,
-            "full_name": cust.full_name,
-            "email": cust.email,
-            "whatsapp_number": cust.whatsapp_number,
-            "segment": cust.segment,
-        },
-        "addresses": [
-            {
-                "address_code": a.address_code,
-                "label": a.label,
-                "install_address": a.install_address,
-                "city_code": a.city_code,
-                "postal_code": a.postal_code,
-                "site_condition_notes": a.site_condition_notes,
-            }
-            for a in addresses
-        ],
-        "subscriptions": [
-            {
-                "subscription_code": s.subscription_code,
-                "sku": s.sku,
-                "monthly_price": s.monthly_price,
-                "status": s.status,
-                "install_address": addr_map[s.install_address_id].install_address if s.install_address_id in addr_map else "-",
-            }
-            for s in subs
-        ],
-        "orders": [
-            {
-                "order_no": o.order_no,
-                "sku": o.sku,
-                "subtotal": o.subtotal,
-                "referral_code": o.referral_code,
-                "status": o.status,
-                "install_address": addr_map[o.install_address_id].install_address if o.install_address_id in addr_map else "-",
-            }
-            for o in orders
-        ],
-        "work_orders": [
-            {
-                "id": w.id,
-                "work_order_code": w.work_order_code,
-                "order_no": order_map[w.order_id].order_no if w.order_id in order_map else "-",
-                "order_status": order_map[w.order_id].status if w.order_id in order_map else "-",
-                "sku": order_map[w.order_id].sku if w.order_id in order_map else "-",
-                "technician_employee_id": w.technician_employee_id,
-                "installation_status": w.installation_status,
-                "install_address": addr_map[w.install_address_id].install_address if w.install_address_id in addr_map else "-",
-                "speedtest_mbps": float(w.speedtest_mbps) if w.speedtest_mbps else None,
-                "rating_score": ratings[w.id].rating_score if w.id in ratings else None,
-                "rating_comment": ratings[w.id].rating_comment if w.id in ratings else None,
-            }
-            for w in wos
-        ],
-        "tickets": [
-            {
-                "ticket_code": t.ticket_code,
-                "type": t.ticket_type,
-                "priority": t.priority,
-                "subject": t.subject,
-                "description": t.description,
-                "status": t.status,
-                "installation_label": _installation_label(t.status),
-                "materials_status": t.materials_status or "NOT_REQUESTED",
-            }
-            for t in tickets
-        ],
-        "invoices": invoices,
-    }
-
-
-@app.post("/api/v1/tickets", status_code=201)
-async def create_ticket(
-    body: TicketCreateRequest,
-    user: dict = Depends(require_roles("CUSTOMER", *CRM_STAFF_ROLES)),
-    db: Session = Depends(get_db),
-):
-    own = None
-    if user.get("role") == "CUSTOMER":
-        own = db.query(Customer).filter_by(customer_code=user.get("sub")).first()
-        if not own:
-            raise HTTPException(status_code=404, detail="Pelanggan tidak ditemukan")
-
-    subscription = None
-    if body.subscription_code:
-        subscription = db.query(Subscription).filter_by(subscription_code=body.subscription_code.strip()).first()
-        if not subscription:
-            raise HTTPException(status_code=404, detail="Langganan tidak ditemukan")
-
-    customer = own
-    if customer is None and body.customer_code:
-        customer = db.query(Customer).filter_by(customer_code=body.customer_code).first()
-        if not customer:
-            raise HTTPException(status_code=404, detail="Pelanggan tidak ditemukan")
-    if customer is None and subscription is not None:
-        customer = db.query(Customer).filter_by(id=subscription.customer_id).first()
-    if customer is None:
-        raise HTTPException(status_code=404, detail="Pelanggan tidak ditemukan")
-
-    if subscription is None:
-        subscription = (
-            db.query(Subscription)
-            .filter_by(customer_id=customer.id)
-            .order_by(Subscription.subscription_code.desc())
-            .first()
-        )
-    if subscription is None:
-        raise HTTPException(status_code=409, detail="Pelanggan belum memiliki langganan")
-    if subscription.customer_id != customer.id:
-        raise HTTPException(status_code=403, detail="Langganan bukan milik pelanggan ini")
-
-    order = _order_of(db, subscription)
-    addr = _address_for(db, subscription, customer.id)
-    ticket = Ticket(
-        ticket_code=_next_ticket_code(db),
-        customer_id=customer.id,
-        subscription_id=subscription.id,
-        ticket_type=body.type,
-        priority=body.priority,
-        subject=body.subject.strip()[:160],
-        description=body.description.strip(),
-        status="OPEN",
-        photo_count=0,
-        materials_status="NOT_REQUESTED",
-    )
-    db.add(ticket)
-    db.flush()
-
-    payload = {
-        "ticket_code": ticket.ticket_code,
-        "type": ticket.ticket_type,
-        "subscription_code": subscription.subscription_code,
-        "customer_code": customer.customer_code,
-        "install_address": _address_payload(addr),
-        "recipient": _recipient_payload(customer),
-        "required_items": [],
-    }
-    if order:
-        payload["order_no"] = order.order_no
-    _enqueue_event(db, "ticket.created", ticket.ticket_code, payload)
-    db.commit()
-
-    await publish_event("ticket.created", "crm", ticket.ticket_code, payload)
-    return {
-        "ticket_code": ticket.ticket_code,
-        "status": ticket.status,
-        "type": ticket.ticket_type,
-        "priority": ticket.priority,
-    }
-
-
-@app.get("/api/v1/tickets")
-def list_tickets(
-    ticket_code: Optional[str] = None,
-    type: Optional[str] = None,
-    status: Optional[str] = None,
-    installation_label: Optional[str] = None,
-    subscription_code: Optional[str] = None,
-    customer_name: Optional[str] = None,
-    city_code: Optional[str] = None,
-    technician_employee_id: Optional[str] = None,
-    materials_status: Optional[str] = None,
-    user: dict = Depends(require_roles("DIRECTOR", "CRM_MANAGER", "CS_AGENT")),
-    db: Session = Depends(get_db),
-):
-    query = db.query(Ticket)
-    if ticket_code:
-        query = query.filter(Ticket.ticket_code == ticket_code)
-    if type:
-        query = query.filter(Ticket.ticket_type == type)
-    if status:
-        query = query.filter(Ticket.status == status)
-    if technician_employee_id:
-        query = query.filter(Ticket.assigned_technician_id == technician_employee_id)
-    if materials_status:
-        query = query.filter(Ticket.materials_status == materials_status)
-    if installation_label:
-        query = query.filter(Ticket.status.in_(LABEL_STATUSES.get(installation_label, ())))
-    if subscription_code or city_code:
-        query = query.outerjoin(Subscription, Subscription.id == Ticket.subscription_id)
-        if subscription_code:
-            query = query.filter(Subscription.subscription_code == subscription_code)
-        if city_code:
-            query = query.outerjoin(
-                CustomerInstallAddress,
-                CustomerInstallAddress.id == Subscription.install_address_id,
-            ).filter(CustomerInstallAddress.city_code == city_code)
-    if customer_name:
-        query = query.join(Customer, Customer.id == Ticket.customer_id).filter(
-            Customer.full_name.like(f"%{customer_name}%")
-        )
-    tickets = query.order_by(Ticket.created_at.desc()).all()
-
-    customer_ids = {t.customer_id for t in tickets}
-    customers = (
-        {c.id: c for c in db.query(Customer).filter(Customer.id.in_(customer_ids)).all()}
-        if customer_ids else {}
-    )
-    subscription_ids = {t.subscription_id for t in tickets if t.subscription_id}
-    subscriptions = (
-        {s.id: s for s in db.query(Subscription).filter(Subscription.id.in_(subscription_ids)).all()}
-        if subscription_ids else {}
-    )
-    address_ids = {s.install_address_id for s in subscriptions.values() if s.install_address_id}
-    addresses = (
-        {a.id: a for a in db.query(CustomerInstallAddress).filter(CustomerInstallAddress.id.in_(address_ids)).all()}
-        if address_ids else {}
-    )
-
-    rows = []
-    for t in tickets:
-        subscription = subscriptions.get(t.subscription_id)
-        addr = addresses.get(subscription.install_address_id) if subscription and subscription.install_address_id else None
-        customer = customers.get(t.customer_id)
-        rows.append({
-            "ticket_code": t.ticket_code,
-            "type": t.ticket_type,
-            "status": t.status,
-            "installation_label": _installation_label(t.status),
-            "subscription_code": subscription.subscription_code if subscription else "",
-            "customer_name": customer.full_name if customer else "",
-            "city_code": addr.city_code if addr else "",
-            "technician_employee_id": t.assigned_technician_id,
-            "materials_status": t.materials_status or "NOT_REQUESTED",
-        })
-    return rows
-
-
-@app.get("/api/v1/tickets/{ticket_code}")
-async def get_ticket(
-    ticket_code: str,
-    user: dict = Depends(require_roles("CUSTOMER", "CS_AGENT", "CRM_MANAGER", "TECHNICIAN", "DIRECTOR")),
-    db: Session = Depends(get_db),
-):
-    ticket = db.query(Ticket).filter_by(ticket_code=ticket_code).first()
-    if not ticket:
-        raise HTTPException(status_code=404, detail="Tiket tidak ditemukan")
-    if user.get("role") == "CUSTOMER":
-        own = db.query(Customer).filter_by(customer_code=user.get("sub")).first()
-        if not own or own.id != ticket.customer_id:
-            raise HTTPException(status_code=403, detail="Tiket bukan milik akun ini")
-    return await _ticket_detail_payload(db, ticket)
-
-
-@app.post("/api/v1/tickets/{ticket_code}/assign")
-async def assign_ticket(
-    ticket_code: str,
-    body: TicketAssignRequest,
-    user: dict = Depends(require_roles("CRM_MANAGER", "DIRECTOR")),
-    db: Session = Depends(get_db),
-):
-    ticket = db.query(Ticket).filter_by(ticket_code=ticket_code).first()
-    if not ticket:
-        raise HTTPException(status_code=404, detail="Tiket tidak ditemukan")
-    MACHINES["TICKET"].assert_transition(ticket.status, "ASSIGNED")
-
-    subscription = _subscription_of(db, ticket)
-    addr = _address_for(db, subscription, ticket.customer_id)
-    ticket.assigned_technician_id = body.technician_employee_id
-    ticket.status = "ASSIGNED"
-    ticket.assigned_at = _now_wib()
-    ticket.assigned_by = str(user.get("sub") or "crm")[:40]
-
-    payload = {
-        "ticket_code": ticket.ticket_code,
-        "subscription_code": subscription.subscription_code if subscription else "",
-        "technician_employee_id": ticket.assigned_technician_id,
-        "assigned_by": ticket.assigned_by,
-        "city_code": addr.city_code if addr else "",
-        "assigned_at": now_wib_iso(),
-    }
-    _enqueue_event(db, "ticket.assigned", ticket.ticket_code, payload)
-    db.commit()
-
-    await publish_event("ticket.assigned", "crm", ticket.ticket_code, payload)
-    return {
-        "ticket_code": ticket.ticket_code,
-        "status": ticket.status,
-        "technician_employee_id": ticket.assigned_technician_id,
-    }
-
-
-@app.post("/api/v1/tickets/{ticket_code}/start")
-def start_ticket(
-    ticket_code: str,
-    user: dict = Depends(require_roles("TECHNICIAN")),
-    db: Session = Depends(get_db),
-):
-    ticket = db.query(Ticket).filter_by(ticket_code=ticket_code).first()
-    if not ticket:
-        raise HTTPException(status_code=404, detail="Tiket tidak ditemukan")
-    _assert_assigned_technician(ticket, user)
-    MACHINES["TICKET"].assert_transition(ticket.status, "IN_PROGRESS")
-    ticket.status = "IN_PROGRESS"
-    db.commit()
-    return {"ticket_code": ticket.ticket_code, "status": ticket.status}
-
-
-@app.post("/api/v1/tickets/{ticket_code}/photos", status_code=201)
-async def upload_ticket_photo(
-    ticket_code: str,
-    request: Request,
-    user: dict = Depends(require_roles("TECHNICIAN")),
-    db: Session = Depends(get_db),
-):
-    ticket = db.query(Ticket).filter_by(ticket_code=ticket_code).first()
-    if not ticket:
-        raise HTTPException(status_code=404, detail="Tiket tidak ditemukan")
-    _assert_assigned_technician(ticket, user)
-
-    photo_path = None
-    if "multipart/form-data" in request.headers.get("content-type", ""):
-        try:
-            form = await request.form()
-        except Exception:
-            form = None
-        upload = form.get("file") if form is not None else None
-        filename = getattr(upload, "filename", None) if upload is not None else None
-        if filename:
-            photo_path = f"uploads/{ticket.ticket_code}/{filename}"
-    else:
-        try:
-            body = await request.json()
-        except ValueError:
-            body = {}
-        if isinstance(body, dict) and body.get("photo_path"):
-            photo_path = str(body["photo_path"])
-
-    ticket.photo_count = (ticket.photo_count or 0) + 1
-    if not photo_path:
-        photo_path = f"uploads/{ticket.ticket_code}/{ticket.photo_count}.jpg"
-    db.commit()
-    return {"photo_path": photo_path, "photo_count": ticket.photo_count}
-
-
-@app.post("/api/v1/tickets/{ticket_code}/items-report")
-async def report_ticket_items(
-    ticket_code: str,
-    body: TicketItemsReportRequest,
-    user: dict = Depends(require_roles("TECHNICIAN")),
-    db: Session = Depends(get_db),
-):
-    ticket = db.query(Ticket).filter_by(ticket_code=ticket_code).first()
-    if not ticket:
-        raise HTTPException(status_code=404, detail="Tiket tidak ditemukan")
-    _assert_assigned_technician(ticket, user)
-    if not ticket.stock_request_no:
-        raise HTTPException(
-            status_code=409,
-            detail="Permintaan barang (stock_request_no) belum diterima dari SCM",
-        )
-
-    payload = {
-        "ticket_code": ticket.ticket_code,
-        "stock_request_no": ticket.stock_request_no,
-        "reported_by": str(user.get("sub") or ""),
-        "lines": [line.model_dump(exclude_none=True) for line in body.lines],
-        "reported_at": now_wib_iso(),
-    }
-    _enqueue_event(db, "ticket.items_reported", ticket.ticket_code, payload)
-    db.commit()
-
-    await publish_event("ticket.items_reported", "crm", ticket.ticket_code, payload)
-    return {"ticket_code": ticket.ticket_code, "reported": True}
-
-
-@app.post("/api/v1/tickets/{ticket_code}/resolve")
-async def resolve_ticket(
-    ticket_code: str,
-    body: TicketResolveRequest,
-    user: dict = Depends(require_roles("TECHNICIAN")),
-    db: Session = Depends(get_db),
-):
-    ticket = db.query(Ticket).filter_by(ticket_code=ticket_code).first()
-    if not ticket:
-        raise HTTPException(status_code=404, detail="Tiket tidak ditemukan")
-    _assert_assigned_technician(ticket, user)
-    if (ticket.photo_count or 0) < 1:
-        raise HTTPException(status_code=409, detail="Tiket belum memiliki foto bukti pengerjaan")
-    MACHINES["TICKET"].assert_transition(ticket.status, "RESOLVED")
-
-    subscription = _subscription_of(db, ticket)
-    order = _order_of(db, subscription)
-    customer = db.query(Customer).filter_by(id=ticket.customer_id).first()
-    resolved_at = _now_wib()
-
-    ticket.status = "RESOLVED"
-    ticket.resolved_at = resolved_at
-    ticket.site_profile = _site_profile_json(body.site_profile)
-    ticket.resolution_notes = (body.resolution_notes or "").strip() or None
-
-    addr = _address_for(db, subscription, ticket.customer_id)
-    if addr:
-        addr.latitude = body.site_profile.latitude
-        addr.longitude = body.site_profile.longitude
-        addr.site_condition_notes = body.site_profile.site_condition_notes
-
-    if order and MACHINES["ORDER"].can(order.status, "COMPLETED"):
-        order.status = "COMPLETED"
-
-    activation_payload = None
-    if subscription and MACHINES["SUBSCRIPTION"].can(subscription.status, "ACTIVE"):
-        subscription.status = "ACTIVE"
-        subscription.activated_at = resolved_at
-        if order:
-            activation_payload = {
-                "subscription_code": subscription.subscription_code,
-                "customer_code": customer.customer_code if customer else "",
-                "order_no": order.order_no,
-                "sku": subscription.sku,
-                "business_line": order.business_line,
-                "monthly_price": int(subscription.monthly_price),
-                "activated_at": now_wib_iso(),
-            }
-            if order.referral_code:
-                activation_payload["referral_code"] = order.referral_code
-
-    resolved_payload = {
-        "ticket_code": ticket.ticket_code,
-        "type": ticket.ticket_type,
-        "subscription_code": subscription.subscription_code if subscription else "",
-        "technician_employee_id": ticket.assigned_technician_id or str(user.get("sub") or ""),
-        "resolved_at": now_wib_iso(),
-        "photo_count": ticket.photo_count or 0,
-    }
-    reconciled_payload = None
-    if ticket.stock_request_no:
-        reconciled_payload = {
-            "ticket_code": ticket.ticket_code,
-            "stock_request_no": ticket.stock_request_no,
-            "ont_serial_number": body.site_profile.ont_serial_number,
-            "cable_used_meters": None,
-        }
-        _enqueue_event(db, "kit.reconciled", ticket.ticket_code, reconciled_payload)
-    _enqueue_event(db, "ticket.resolved", ticket.ticket_code, resolved_payload)
-    if activation_payload:
-        _enqueue_event(db, "subscription.activated", subscription.subscription_code, activation_payload)
-    db.commit()
-
-    await publish_event("ticket.resolved", "crm", ticket.ticket_code, resolved_payload)
-    if activation_payload:
-        await publish_event("subscription.activated", "crm", subscription.subscription_code, activation_payload)
-    if reconciled_payload:
-        await publish_event("kit.reconciled", "crm", ticket.ticket_code, reconciled_payload)
-    return {
-        "ticket_code": ticket.ticket_code,
-        "status": ticket.status,
-        "subscription_status": subscription.status if subscription else None,
-    }
-
-
-@app.post("/api/v1/tickets/{ticket_code}/rating", status_code=201)
-async def rate_technician(
-    ticket_code: str,
-    body: TicketRatingRequest,
-    user: dict = Depends(require_roles("CUSTOMER")),
-    db: Session = Depends(get_db),
-):
-    ticket = db.query(Ticket).filter_by(ticket_code=ticket_code).first()
-    if not ticket:
-        raise HTTPException(status_code=404, detail="Tiket tidak ditemukan")
-    customer = db.query(Customer).filter_by(customer_code=user.get("sub")).first()
-    if not customer or customer.id != ticket.customer_id:
-        raise HTTPException(status_code=403, detail="Tiket bukan milik akun ini")
-    if ticket.status not in ("RESOLVED", "CLOSED"):
-        raise HTTPException(status_code=409, detail="Rating hanya untuk tiket yang sudah selesai")
-    if not ticket.assigned_technician_id:
-        raise HTTPException(status_code=409, detail="Tiket belum memiliki teknisi")
-
-    rating = db.query(TechnicianRating).filter_by(ticket_id=ticket.id).first()
-    if rating:
-        rating.rating_score = body.rating_score
-        rating.rating_comment = body.rating_comment
-    else:
-        rating = TechnicianRating(
-            ticket_id=ticket.id,
-            work_order_id=None,
-            customer_id=ticket.customer_id,
-            technician_employee_id=ticket.assigned_technician_id,
-            rating_score=body.rating_score,
-            rating_comment=body.rating_comment,
-        )
-        db.add(rating)
-
-    payload = {
-        "ticket_code": ticket.ticket_code,
-        "technician_employee_id": rating.technician_employee_id,
-        "rating_score": body.rating_score,
-        "rated_at": now_wib_iso(),
-    }
-    if body.rating_comment:
-        payload["rating_comment"] = body.rating_comment
-    _enqueue_event(db, "technician.rated", ticket.ticket_code, payload)
-    db.commit()
-
-    await publish_event("technician.rated", "crm", ticket.ticket_code, payload)
-    return {"ticket_code": ticket.ticket_code, "rating_score": body.rating_score}
-
-
-@app.get("/api/v1/technician/tickets")
-async def list_my_tickets(
-    user: dict = Depends(require_roles("TECHNICIAN")),
-    db: Session = Depends(get_db),
-):
-    tickets = (
-        db.query(Ticket)
-        .filter(Ticket.assigned_technician_id == user.get("sub"))
-        .order_by(Ticket.created_at.desc())
-        .all()
-    )
-    customer_ids = {t.customer_id for t in tickets}
-    customers = (
-        {c.id: c for c in db.query(Customer).filter(Customer.id.in_(customer_ids)).all()}
-        if customer_ids else {}
-    )
-    subscription_ids = {t.subscription_id for t in tickets if t.subscription_id}
-    subscriptions = (
-        {s.id: s for s in db.query(Subscription).filter(Subscription.id.in_(subscription_ids)).all()}
-        if subscription_ids else {}
-    )
-    address_ids = {s.install_address_id for s in subscriptions.values() if s.install_address_id}
-    addresses = (
-        {a.id: a for a in db.query(CustomerInstallAddress).filter(CustomerInstallAddress.id.in_(address_ids)).all()}
-        if address_ids else {}
-    )
-
-    kits: dict[str, list] = {}
-    rows = []
-    for t in tickets:
-        subscription = subscriptions.get(t.subscription_id)
-        addr = addresses.get(subscription.install_address_id) if subscription and subscription.install_address_id else None
-        customer = customers.get(t.customer_id)
-        if subscription:
-            if subscription.sku not in kits:
-                kits[subscription.sku] = await _fetch_required_items(subscription.sku)
-            required_items = kits[subscription.sku]
-        else:
-            required_items = []
-        rows.append({
-            "ticket_code": t.ticket_code,
-            "type": t.ticket_type,
-            "status": t.status,
-            "recipient_name": customer.full_name if customer else "",
-            "install_address": _address_payload(addr),
-            "materials_status": t.materials_status or "NOT_REQUESTED",
-            "required_items": required_items,
-            "issued_items": [],
-        })
-    return rows
-
-
-@app.get("/api/v1/technicians/available")
-async def list_available_technicians(
-    ticket_code: Optional[str] = None,
-    city_code: Optional[str] = None,
-    user: dict = Depends(require_roles("CRM_MANAGER", "DIRECTOR")),
-    db: Session = Depends(get_db),
-):
-    city = city_code
-    if not city and ticket_code:
-        ticket = db.query(Ticket).filter_by(ticket_code=ticket_code).first()
-        if not ticket:
-            raise HTTPException(status_code=404, detail="Tiket tidak ditemukan")
-        addr = _address_for(db, _subscription_of(db, ticket), ticket.customer_id)
-        city = addr.city_code if addr else None
-
-    params = {"role": "TECHNICIAN"}
-    if city:
-        params["city_code"] = city
-    try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            response = await client.get(
-                f"{settings.HRM_API_URL}/api/v1/employees/available",
-                params=params,
-                headers=service_headers("crm", ["employees:read", "employees:available"], correlation_id=ticket_code),
-            )
-    except Exception as exc:
-        logger.warning("Gagal mengambil teknisi tersedia dari HRM: %s", exc)
-        return []
-    if response.status_code != 200:
-        logger.warning("HRM menolak daftar teknisi tersedia dengan HTTP %s", response.status_code)
-        return []
-    data = response.json()
-    return data if isinstance(data, list) else []
-
-
-@app.post("/api/v1/work-orders/{work_order_id}/assign")
-async def assign_work_order(
-    work_order_id: str,
-    body: WorkOrderAssignRequest,
-    user: dict = Depends(require_roles("CRM_MANAGER", "CS_AGENT", "DIRECTOR")),
-    db: Session = Depends(get_db),
-):
-    wo = db.query(WorkOrder).filter_by(id=work_order_id).first()
-    if not wo:
-        raise HTTPException(status_code=404, detail="Work order tidak ditemukan")
-    if wo.installation_status == "COMPLETED":
-        raise HTTPException(status_code=409, detail="Work order sudah selesai; teknisi tidak bisa diubah")
-    wo.technician_employee_id = body.technician_employee_id
-    wo.installation_status = "IN_PROGRESS"
-
-    # Penugasan lewat work order lama tetap harus sampai ke tiket kontrak dan SCM/HRM,
-    # kalau tidak SCM menampilkan "teknisi belum ditugaskan".
-    ticket = _ticket_for_order(db, wo.order_id)
-    subscription = _subscription_of(db, ticket) if ticket else None
-    assigned_at = now_wib_iso()
-    if ticket and ticket.status in ("OPEN", "ASSIGNED"):
-        ticket.assigned_technician_id = body.technician_employee_id
-        ticket.assigned_by = str(user.get("sub") or "")
-        ticket.assigned_at = _now_wib()
-        ticket.status = "ASSIGNED"
-    db.commit()
-
-    await publish_event("workorder.assigned", "crm", wo.work_order_code, {
-        "work_order_code": wo.work_order_code,
-        "technician_employee_id": body.technician_employee_id,
-        **({"ticket_code": ticket.ticket_code} if ticket else {}),
-    })
-    if ticket and subscription:
-        addr = _address_for(db, subscription, subscription.customer_id)
-        await publish_event("ticket.assigned", "crm", ticket.ticket_code, {
-            "ticket_code": ticket.ticket_code,
-            "subscription_code": subscription.subscription_code,
-            "technician_employee_id": body.technician_employee_id,
-            "assigned_by": str(user.get("sub") or ""),
-            "city_code": addr.city_code if addr else "",
-            "assigned_at": assigned_at,
-        })
-    return {
-        "work_order_code": wo.work_order_code,
-        "ticket_code": ticket.ticket_code if ticket else None,
-        "technician_employee_id": wo.technician_employee_id,
-        "installation_status": wo.installation_status,
-    }
-
-
-@app.post("/api/v1/work-orders/{work_order_id}/complete")
-async def update_work_order(
-    work_order_id: str,
-    body: WorkOrderUpdateRequest,
-    user: dict = Depends(require_roles("TECHNICIAN", "CRM_MANAGER", "DIRECTOR")),
-    db: Session = Depends(get_db),
-):
-    wo = db.query(WorkOrder).filter_by(id=work_order_id).first()
-    if not wo:
-        raise HTTPException(status_code=404, detail="Work order tidak ditemukan")
-    wo.installation_status = body.installation_status
-    wo.ont_serial_number = body.ont_serial_number or wo.ont_serial_number
-    wo.cable_used_meters = body.cable_used_meters if body.cable_used_meters is not None else wo.cable_used_meters
-    wo.signal_dbm = body.signal_dbm if body.signal_dbm is not None else wo.signal_dbm
-    wo.speedtest_mbps = body.speedtest_mbps if body.speedtest_mbps is not None else wo.speedtest_mbps
-    wo.site_condition_notes = body.site_condition_notes or wo.site_condition_notes
-    if wo.install_address_id and body.site_condition_notes:
-        addr = db.query(CustomerInstallAddress).filter_by(id=wo.install_address_id).first()
-        if addr:
-            addr.site_condition_notes = body.site_condition_notes
-    ticket = _ticket_for_order(db, wo.order_id)
-    subscription = _subscription_of(db, ticket) if ticket else None
-    activated = False
-    if body.installation_status == "COMPLETED":
-        order = db.query(Order).filter_by(id=wo.order_id).first()
-        if order:
-            order.status = "COMPLETED"
-        if ticket:
-            ticket.assigned_technician_id = ticket.assigned_technician_id or wo.technician_employee_id
-            if ticket.status not in ("RESOLVED", "CLOSED", "CANCELLED"):
-                # Tiket bisa masih OPEN kalau work order diselesaikan tanpa penugasan tiket.
-                for target in ("ASSIGNED", "IN_PROGRESS", "RESOLVED"):
-                    if ticket.status == target:
-                        continue
-                    MACHINES["TICKET"].assert_transition(ticket.status, target)
-                    ticket.status = target
-            if ticket.status == "RESOLVED" and ticket.resolved_at is None:
-                ticket.resolved_at = _now_wib()
-                ticket.site_profile = json.dumps({
-                    "ont_serial_number": wo.ont_serial_number,
-                    "signal_dbm": float(wo.signal_dbm) if wo.signal_dbm is not None else None,
-                    "speedtest_mbps": float(wo.speedtest_mbps) if wo.speedtest_mbps is not None else None,
-                    "site_condition_notes": wo.site_condition_notes,
-                })
-        if subscription and subscription.status == "PENDING":
-            subscription.status = "ACTIVE"
-            subscription.activated_at = _now_wib()
-            activated = True
-    db.commit()
-
-    resolved_at = now_wib_iso()
-    if body.installation_status == "COMPLETED":
-        await publish_event("kit.reconciled", "crm", wo.work_order_code, {
-            "work_order_code": wo.work_order_code,
-            "ont_serial_number": wo.ont_serial_number,
-            "cable_used_meters": wo.cable_used_meters or 25,
-            **({"ticket_code": ticket.ticket_code, "stock_request_no": ticket.stock_request_no}
-               if ticket else {}),
-        })
-        if ticket:
-            await publish_event("ticket.resolved", "crm", ticket.ticket_code, {
-                "ticket_code": ticket.ticket_code,
-                "type": ticket.ticket_type,
-                "subscription_code": subscription.subscription_code if subscription else "",
-                "technician_employee_id": ticket.assigned_technician_id or wo.technician_employee_id or "",
-                "resolved_at": resolved_at,
-                "photo_count": ticket.photo_count or 0,
-            })
-        if activated and subscription:
-            order = db.query(Order).filter_by(id=subscription.order_id).first()
-            await publish_event("subscription.activated", "crm", subscription.subscription_code, {
-                "subscription_code": subscription.subscription_code,
-                "customer_code": customer.customer_code if (customer := db.query(Customer).filter_by(id=subscription.customer_id).first()) else "",
-                "order_no": order.order_no if order else "",
-                "sku": subscription.sku,
-                "business_line": order.business_line if order else "",
-                "monthly_price": subscription.monthly_price,
-                "activated_at": resolved_at,
-            })
-    return {"work_order_code": wo.work_order_code, "installation_status": wo.installation_status}
-
-
-@app.post("/api/v1/ratings", status_code=201)
-async def submit_technician_rating(
-    body: TechnicianRatingRequest,
-    user: dict = Depends(require_roles("CUSTOMER", *CRM_STAFF_ROLES)),
-    db: Session = Depends(get_db),
-):
-    wo = db.query(WorkOrder).filter_by(id=body.work_order_id).first()
-    if not wo:
-        raise HTTPException(status_code=404, detail="Work order tidak ditemukan")
-    if not wo.technician_employee_id:
-        raise HTTPException(status_code=409, detail="Work order belum memiliki teknisi")
-    existing = db.query(TechnicianRating).filter_by(work_order_id=wo.id).first()
-    if existing:
-        existing.rating_score = body.rating_score
-        existing.rating_comment = body.rating_comment
-        db.commit()
-        rating = existing
-    else:
-        order = db.query(Order).filter_by(id=wo.order_id).first()
-        rating = TechnicianRating(
-            work_order_id=wo.id,
-            customer_id=order.customer_id,
-            technician_employee_id=wo.technician_employee_id,
-            rating_score=body.rating_score,
-            rating_comment=body.rating_comment,
-        )
-        db.add(rating)
-        db.commit()
-
-    # Kontrak technician.rated memakai ticket_code dan rated_at; work_order_code ikut sebagai rujukan lama.
-    ticket = _ticket_for_order(db, wo.order_id)
-    payload = {
-        "work_order_code": wo.work_order_code,
-        "technician_employee_id": rating.technician_employee_id,
-        "rating_score": body.rating_score,
-        "rated_at": now_wib_iso(),
-    }
-    if ticket:
-        payload["ticket_code"] = ticket.ticket_code
-    if body.rating_comment:
-        payload["rating_comment"] = body.rating_comment
-    await publish_event("technician.rated", "crm", payload.get("ticket_code", wo.work_order_code), payload)
-    return {"status": "recorded", "rating_score": body.rating_score}
-
-
-@app.get("/api/v1/dashboard/summary")
-def crm_dashboard_summary(
-    user: dict = Depends(require_roles(*CRM_STAFF_ROLES)),
-    db: Session = Depends(get_db),
-):
-    is_technician = user.get("role") == "TECHNICIAN"
-    if is_technician:
-        # Dashboard teknisi hanya menampilkan pekerjaan yang ditugaskan kepadanya.
-        orders = []
-        wos = (
-            db.query(WorkOrder)
-            .filter(WorkOrder.technician_employee_id == user.get("sub"))
-            .order_by(WorkOrder.created_at.desc())
-            .limit(25)
-            .all()
-        )
-        tickets = (
-            db.query(Ticket)
-            .filter(Ticket.assigned_technician_id == user.get("sub"))
-            .order_by(Ticket.created_at.desc())
-            .limit(25)
-            .all()
-        )
-        campaigns = []
-    else:
-        orders = db.query(Order).order_by(Order.created_at.desc()).limit(25).all()
-        wos = db.query(WorkOrder).order_by(WorkOrder.created_at.desc()).limit(25).all()
-        tickets = db.query(Ticket).order_by(Ticket.created_at.desc()).limit(25).all()
-        campaigns = db.query(Campaign).all()
-    ratings = db.query(TechnicianRating).all()
-    customers = {c.id: c for c in db.query(Customer).all()}
-    addresses = {a.id: a for a in db.query(CustomerInstallAddress).all()}
-    orders_map = {o.id: o for o in orders}
-    ratings_by_wo = {r.work_order_id: r for r in ratings}
-
-    return {
-        "kpis": {
-            "total_customers": db.query(Customer).count(),
-            "active_subscriptions": db.query(Subscription).filter_by(status="ACTIVE").count(),
-            "pending_work_orders": db.query(WorkOrder).filter(WorkOrder.installation_status != "COMPLETED").count(),
-            "open_tickets": db.query(Ticket).filter(Ticket.status != "CLOSED").count(),
-            "avg_technician_rating": round(sum(r.rating_score for r in ratings) / len(ratings), 2) if ratings else 0,
-        },
-        "campaigns": [
-            {"campaign_code": c.campaign_code, "name": c.name, "channel": c.channel, "is_active": c.is_active}
-            for c in campaigns
-        ],
-        "orders": [
-            {
-                "id": o.id,
-                "order_no": o.order_no,
-                "customer_code": customers[o.customer_id].customer_code if o.customer_id in customers else "-",
-                "customer_name": customers[o.customer_id].full_name if o.customer_id in customers else "-",
-                "city_code": addresses[o.install_address_id].city_code if o.install_address_id in addresses else "BDG",
-                "install_address": addresses[o.install_address_id].install_address if o.install_address_id in addresses else "-",
-                "sku": o.sku,
-                "business_line": o.business_line,
-                "referral_code": o.referral_code,
-                "subtotal": o.subtotal,
-                "status": o.status,
-            }
-            for o in orders
-        ],
-        "work_orders": [
-            {
-                "id": w.id,
-                "work_order_code": w.work_order_code,
-                "order_no": orders_map[w.order_id].order_no if w.order_id in orders_map else "-",
-                "sku": orders_map[w.order_id].sku if w.order_id in orders_map else "HOME-50",
-                "customer_name": customers[orders_map[w.order_id].customer_id].full_name if w.order_id in orders_map and orders_map[w.order_id].customer_id in customers else "-",
-                "technician_employee_id": w.technician_employee_id,
-                "installation_status": w.installation_status,
-                "city_code": addresses[w.install_address_id].city_code if w.install_address_id in addresses else "BDG",
-                "install_address": addresses[w.install_address_id].install_address if w.install_address_id in addresses else "-",
-                "ont_serial_number": w.ont_serial_number,
-                "cable_used_meters": w.cable_used_meters,
-                "signal_dbm": float(w.signal_dbm) if w.signal_dbm else None,
-                "speedtest_mbps": float(w.speedtest_mbps) if w.speedtest_mbps else None,
-                "site_condition_notes": w.site_condition_notes,
-                "rating_score": ratings_by_wo[w.id].rating_score if w.id in ratings_by_wo else None,
-            }
-            for w in wos
-        ],
-        "tickets": [
-            {
-                "ticket_code": t.ticket_code,
-                "type": t.ticket_type,
-                "customer_code": customers[t.customer_id].customer_code if t.customer_id in customers else "-",
-                "customer_name": customers[t.customer_id].full_name if t.customer_id in customers else "-",
-                "customer_email": customers[t.customer_id].email if t.customer_id in customers else "-",
-                "priority": t.priority,
-                "subject": t.subject,
-                "description": t.description,
-                "status": t.status,
-                "assigned_technician_id": t.assigned_technician_id,
-            }
-            for t in tickets
-        ],
-    }
-
-
-@app.post("/internal/events")
-async def receive_event(
-    request: Request,
-    x_telconusa_signature: str | None = Header(default=None),
-    db: Session = Depends(get_db),
-):
-    raw_body = await request.body()
-    if not verify_signature(raw_body, x_telconusa_signature):
-        raise HTTPException(status_code=401, detail="Invalid event HMAC signature")
-    event = json.loads(raw_body.decode("utf-8"))
-    event_id = event.get("event_id", str(uuid.uuid4()))
-    if db.query(ProcessedEvent).filter_by(event_id=event_id).first():
-        return {"status": "duplicate_ignored"}
-
-    event_type = event.get("event_type")
+def _handle_invoice_issued(db: Session, event: dict) -> None:
     data = event.get("data", {})
-    outbound: list[tuple[str, str, dict]] = []
+    order = db.query(Order).filter_by(order_no=data.get("order_no")).first()
+    if order and MACHINES["ORDER"].can(order.status, "AWAITING_PAYMENT"):
+        order.status = "AWAITING_PAYMENT"
 
-    if event_type in ("invoice.issued", "invoice.paid"):
-        order = db.query(Order).filter_by(order_no=data.get("order_no")).first()
-        if order:
-            _move_order(order, "PAID" if event_type == "invoice.paid" else "AWAITING_PAYMENT")
-            if event_type == "invoice.paid":
-                subscription = db.query(Subscription).filter_by(order_id=order.id).first()
-                customer = db.query(Customer).filter_by(id=order.customer_id).first()
-                if subscription and customer:
-                    payload = await _create_installation_ticket(db, order, subscription, customer)
-                    if payload:
-                        outbound.append(("ticket.created", payload["ticket_code"], payload))
-                else:
-                    logger.warning("invoice.paid %s: langganan atau pelanggan tidak ditemukan", order.order_no)
-    elif event_type in ("stockrequest.ready", "stockrequest.pending"):
-        status = "PENDING_STOCK" if event_type == "stockrequest.pending" else "READY_TO_ISSUE"
-        _apply_materials_status(db, data, status)
-    elif event_type == "stock.issued":
-        _apply_materials_status(db, data, "ISSUED")
-    elif event_type == "stock.returned":
-        _apply_materials_status(db, data, "RETURNED")
-    elif event_type == "stockrequest.cancelled":
-        _apply_materials_status(db, data, "CANCELLED")
 
-    db.add(ProcessedEvent(event_id=event_id, event_type=event_type or "unknown"))
-    db.commit()
-    for event_name, correlation_id, payload in outbound:
-        await publish_event(event_name, "crm", correlation_id, payload)
-    return {"status": "processed", "event_id": event_id}
+async def _handle_invoice_paid(db: Session, event: dict) -> None:
+    data = event.get("data", {})
+    order = db.query(Order).filter_by(order_no=data.get("order_no")).first()
+    if not order or not MACHINES["ORDER"].can(order.status, "PAID"):
+        return
+
+    order.status = "PAID"
+    if order.business_line == "PREPAID":
+        return
+
+    existing_tkt = db.query(Ticket).filter_by(order_id=order.id, type="INSTALLATION").first()
+    if existing_tkt:
+        return
+
+    sub = db.query(Subscription).filter_by(order_id=order.id).first()
+    cust = db.query(Customer).filter_by(id=order.customer_id).first()
+    addr = db.query(CustomerInstallAddress).filter_by(id=order.install_address_id).first() if order.install_address_id else None
+
+    t_code = _next_ticket_code(db)
+    required_items = await _fetch_package_kit(order.sku, t_code)
+
+    t = Ticket(
+        ticket_code=t_code,
+        customer_id=order.customer_id,
+        subscription_id=sub.id if sub else None,
+        order_id=order.id,
+        install_address_id=order.install_address_id,
+        type="INSTALLATION",
+        priority="P3",
+        subject=f"Instalasi {order.sku}",
+        description=f"Tiket instalasi otomatis untuk order {order.order_no}",
+        status="OPEN",
+        materials_status="REQUESTED" if required_items else "NOT_REQUESTED",
+        required_items_json=json.dumps(required_items),
+    )
+    db.add(t)
+
+    enqueue_event(
+        db,
+        OutboxEvent,
+        "ticket.created",
+        t_code,
+        {
+            "ticket_code": t_code,
+            "type": "INSTALLATION",
+            "order_no": order.order_no,
+            "subscription_code": sub.subscription_code if sub else "",
+            "customer_code": cust.customer_code if cust else "",
+            "install_address": {
+                "address_code": addr.address_code if addr else "",
+                "address": addr.install_address if addr else "",
+                "city_code": addr.city_code if addr else "BDG",
+                "postal_code": addr.postal_code if addr else "",
+            },
+            "recipient": {
+                "name": (sub.recipient_name if sub and sub.recipient_name else (cust.full_name if cust else "")),
+                "whatsapp": (sub.recipient_whatsapp if sub and sub.recipient_whatsapp else (cust.whatsapp_number if cust else "")),
+                "email": (sub.recipient_email if sub else (cust.email if cust else None)),
+            },
+            "required_items": required_items,
+        },
+        source="crm",
+    )
+
+
+def _handle_stockrequest_pending(db: Session, event: dict) -> None:
+    data = event.get("data", {})
+    t = db.query(Ticket).filter_by(ticket_code=data.get("ticket_code")).first()
+    if t:
+        t.materials_status = "PENDING_STOCK"
+        t.stock_request_no = data.get("stock_request_no") or t.stock_request_no
+
+
+def _handle_stockrequest_ready(db: Session, event: dict) -> None:
+    data = event.get("data", {})
+    t = db.query(Ticket).filter_by(ticket_code=data.get("ticket_code")).first()
+    if t:
+        t.materials_status = "READY_TO_ISSUE"
+        t.stock_request_no = data.get("stock_request_no") or t.stock_request_no
+
+
+def _handle_stock_issued(db: Session, event: dict) -> None:
+    data = event.get("data", {})
+    t = db.query(Ticket).filter_by(ticket_code=data.get("ticket_code")).first()
+    if t:
+        t.materials_status = "ISSUED"
+        t.stock_request_no = data.get("stock_request_no") or t.stock_request_no
+        if isinstance(data.get("lines"), list):
+            t.issued_items_json = json.dumps(data["lines"])
+
+
+def _handle_stock_returned(db: Session, event: dict) -> None:
+    data = event.get("data", {})
+    t = db.query(Ticket).filter_by(ticket_code=data.get("ticket_code")).first()
+    if t:
+        t.materials_status = "RETURNED"
+        t.stock_request_no = data.get("stock_request_no") or t.stock_request_no
+
+
+def _handle_stockrequest_cancelled(db: Session, event: dict) -> None:
+    data = event.get("data", {})
+    t = db.query(Ticket).filter_by(ticket_code=data.get("ticket_code")).first()
+    if t:
+        t.materials_status = "CANCELLED"
+        t.stock_request_no = data.get("stock_request_no") or t.stock_request_no
+
+
+app.include_router(
+    create_events_router(
+        get_db,
+        ProcessedEvent,
+        {
+            "invoice.issued": _handle_invoice_issued,
+            "invoice.paid": _handle_invoice_paid,
+            "stockrequest.pending": _handle_stockrequest_pending,
+            "stockrequest.ready": _handle_stockrequest_ready,
+            "stockrequest.cancelled": _handle_stockrequest_cancelled,
+            "stock.issued": _handle_stock_issued,
+            "stock.returned": _handle_stock_returned,
+        },
+    )
+)
