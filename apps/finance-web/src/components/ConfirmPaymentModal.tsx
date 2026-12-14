@@ -76,7 +76,7 @@ export function ConfirmPaymentModal({
         <form onSubmit={submit} className="mt-4 space-y-4">
           <div>
             <div className="mb-1.5 flex items-center justify-between">
-              <label className="text-xs font-semibold text-slate-700">Nominal Diterima (IDR)</label>
+              <label className="text-xs font-semibold text-slate-700">Nominal Diterima (Rp)</label>
               <button
                 type="button"
                 onClick={() => setAmount(remaining)}
@@ -96,15 +96,14 @@ export function ConfirmPaymentModal({
             />
             {isPartial && (
               <p className="mt-1.5 text-[11px] font-medium text-amber-700">
-                Pembayaran sebagian: status invoice menjadi <strong>PARTIALLY_PAID</strong> dan event{" "}
-                <code className="font-mono-num">invoice.paid</code> belum dikirim ke CRM hingga lunas.
+                Karena nominal kurang dari sisa tagihan, status menjadi Partially Paid dan layanan aktif setelah lunas.
               </p>
             )}
           </div>
 
           <div>
             <label className="mb-1.5 block text-xs font-semibold text-slate-700">
-              Nomor Referensi Bank / VA
+              Referensi Bank / VA
             </label>
             <input
               required
@@ -129,7 +128,7 @@ export function ConfirmPaymentModal({
               disabled={busy || amount <= 0 || !bankRef.trim()}
               className="rounded-xl bg-[#E11D2E] px-4 py-2 text-xs font-semibold text-white hover:bg-[#BE123C] disabled:opacity-50 cursor-pointer"
             >
-              {busy ? "Memverifikasi..." : isPartial ? "Catat Bayar Sebagian" : "Konfirmasi Lunas"}
+              {busy ? "Menyimpan..." : isPartial ? "Catat Sebagian" : "Konfirmasi Lunas"}
             </button>
           </div>
         </form>

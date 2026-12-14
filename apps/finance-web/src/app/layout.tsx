@@ -8,7 +8,7 @@ const inter = Inter({ subsets: ["latin"], weight: ["400", "500", "600", "700"], 
 const mono = JetBrains_Mono({ subsets: ["latin"], weight: ["400", "500", "600"], variable: "--font-mono" });
 
 export const metadata: Metadata = {
-  title: "TelcoNusa Finance Web — PT TelkoNusa Digital",
+  title: "TelcoNusa Finance — PT TelkoNusa Digital",
   icons: { icon: "/brand/logos/telconusa-orbit-icon.svg" },
 };
 

@@ -28,10 +28,10 @@ export function RejectModal({
         <div className="flex items-start justify-between gap-3">
           <div>
             <h3 className="font-display text-base font-bold text-slate-900">
-              Tolak Payroll {runId}
+              Reject Payroll {runId}
             </h3>
             <p className="mt-1 text-xs text-slate-500">
-              Alasan penolakan akan dikirim langsung ke tim HRM agar dapat direvisi dan diajukan ulang.
+              Catatan penolakan akan dikirim ke tim HRM untuk direvisi lalu diajukan ulang.
             </p>
           </div>
           <button
@@ -46,7 +46,7 @@ export function RejectModal({
         <form onSubmit={submit} className="mt-4 space-y-4">
           <div>
             <label className="mb-1.5 block text-xs font-semibold text-slate-700">
-              Catatan / Alasan Penolakan
+              Alasan Penolakan
             </label>
             <textarea
               required
@@ -54,7 +54,7 @@ export function RejectModal({
               autoFocus
               value={note}
               onChange={(e) => setNote(e.target.value)}
-              placeholder="Contoh: Nominal lembur periode ini perlu verifikasi ulang dengan rekap absensi."
+              placeholder="Contoh: Nominal lembur bulan ini perlu dicek ulang dengan data absensi."
               className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-xs text-slate-900 outline-none transition focus:border-[#E11D2E] focus:bg-white focus:ring-3 focus:ring-rose-100"
             />
           </div>
@@ -72,7 +72,7 @@ export function RejectModal({
               disabled={busy || !note.trim()}
               className="rounded-xl bg-[#E11D2E] px-4 py-2 text-xs font-semibold text-white hover:bg-[#BE123C] disabled:opacity-50 cursor-pointer"
             >
-              {busy ? "Mengirim..." : "Konfirmasi Tolak"}
+              {busy ? "Mengirim..." : "Kirim Penolakan"}
             </button>
           </div>
         </form>

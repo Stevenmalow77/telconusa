@@ -33,32 +33,50 @@ import { FINANCE_API, FINANCE_ROLES, buildEmployeeSsoUrl, clearAuth, formatIDR, 
 
 type FinModule = "overview" | "ar" | "ap" | "gl" | "budget" | "koneksi";
 
+const ROLE_LABELS: Record<string, string> = {
+  FINANCE_MANAGER: "Manajer Keuangan",
+  AP_STAFF: "Staf AP",
+  AR_STAFF: "Staf AR",
+  ACCOUNTANT: "Akuntan",
+  DIRECTOR: "Direktur Utama",
+  SCM_MANAGER: "Manajer SCM",
+};
+
 const TAB_META: Record<FinModule, { title: string; subtitle: string }> = {
   overview: {
-    title: "Ringkasan & Laporan Keuangan",
-    subtitle: "Ikhtisar posisi kas, laba rugi SAK, dan neraca saldo real-time",
+    title: "Dashboard Keuangan",
+    subtitle: "Ringkasan kas, laba rugi, dan Trial Balance terkini",
   },
   ar: {
-    title: "Piutang Pelanggan (AR) & Virtual Account",
-    subtitle: "Aging piutang, daftar tagihan pelanggan, dan verifikasi pembayaran VA",
+    title: "Invoice & Piutang (AR)",
+    subtitle: "Kelola invoice pelanggan, Virtual Account, dan konfirmasi pembayaran",
   },
   ap: {
-    title: "Utang, Payroll & Persetujuan PO",
-    subtitle: "Otorisasi payroll HRM, persetujuan PO SCM, dan three-way match vendor",
+    title: "Payroll, PO & Vendor (AP)",
+    subtitle: "Approval payroll HRM, PO dari SCM, dan pembayaran vendor",
   },
   gl: {
-    title: "Buku Besar (GL) & Periode Fiskal",
-    subtitle: "Jurnal akrual otomatis double-entry dan kontrol penguncian periode",
+    title: "General Ledger & Fiscal Period",
+    subtitle: "Jurnal otomatis double-entry dan kontrol tutup buku periode",
   },
   budget: {
-    title: "Anggaran & Cost Center",
-    subtitle: "Monitoring serapan anggaran 2026 dan simulator API cek pagu",
+    title: "Budget & Cost Center",
+    subtitle: "Pantau pemakaian budget 2026 dan cek sisa anggaran",
   },
   koneksi: {
-    title: "Koneksi Layanan Antar-Modul",
-    subtitle: "Konfigurasi alamat runtime untuk integrasi CRM, HRM, dan SCM",
+    title: "Service Endpoints",
+    subtitle: "Atur alamat API modul CRM, HRM, dan SCM",
   },
 };
+
+const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"];
+
+function formatPeriodLabel(code: string) {
+  const [yr, mo] = String(code || "").split("-");
+  const idx = Number(mo) - 1;
+  if (!yr || Number.isNaN(idx) || idx < 0 || idx > 11) return code;
+  return `${MONTH_NAMES[idx]} ${yr}`;
+}
 
 function initialsOf(name?: string) {
   if (!name) return "FN";
@@ -87,7 +105,7 @@ export default function FinanceAccountingSuitePage() {
   const [tab, setTab] = useState<FinModule>("overview");
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [expandedJe, setExpandedJe] = useState<string | null>("JE-000001");
+  const [expandedJe, setExpandedJe] = useState<string | null>(null);
   const [rejectingRunId, setRejectingRunId] = useState<string | null>(null);
   const [confirmingInvoice, setConfirmingInvoice] = useState<any | null>(null);
 
@@ -95,8 +113,10 @@ export default function FinanceAccountingSuitePage() {
   const [tbFilter, setTbFilter] = useState<string>("ALL");
   const [tbSearch, setTbSearch] = useState("");
   const [arFilter, setArFilter] = useState<string>("ALL");
+  const [arPeriod, setArPeriod] = useState<string>("ALL");
   const [arSearch, setArSearch] = useState("");
   const [apSearch, setApSearch] = useState("");
+  const [glPeriod, setGlPeriod] = useState<string>("ALL");
   const [glSearch, setGlSearch] = useState("");
 
   // Budget simulator
@@ -127,7 +147,13 @@ export default function FinanceAccountingSuitePage() {
         router.replace("/login");
         return;
       }
-      if (res.ok) setData(await res.json());
+      if (res.ok) {
+        const json = await res.json();
+        setData(json);
+        if (json?.journals?.length) {
+          setExpandedJe((prev) => prev ?? json.journals[0].journal_no);
+        }
+      }
 
       await Promise.all([
         fetch(`${FINANCE_API}/api/v1/settings/endpoints`, {
@@ -183,8 +209,8 @@ export default function FinanceAccountingSuitePage() {
       if (res.ok) {
         pushToast(
           action === "approve"
-            ? `Payroll ${runId} disetujui & dibayar ${formatIDR(body.net_pay)} (${body.journal_no}). Slip gaji diterbitkan HRM.`
-            : `Payroll ${runId} ditolak & dikembalikan ke HRM (${body.journal_no}).`,
+            ? `Payroll ${runId} disetujui & dibayar ${formatIDR(body.net_pay)} (${body.journal_no}). Slip gaji terbit di HRM.`
+            : `Payroll ${runId} di-reject dan dikembalikan ke HRM (${body.journal_no}).`,
           action === "approve" ? "success" : "info"
         );
         setRejectingRunId(null);
@@ -210,9 +236,9 @@ export default function FinanceAccountingSuitePage() {
       const body = await res.json().catch(() => null);
       if (res.ok) {
         setEndpoints(body.endpoints || endpoints);
-        pushToast("Base URL layanan tersimpan dan langsung aktif.", "success");
+        pushToast("Service URL tersimpan dan langsung aktif.", "success");
       } else {
-        pushToast(body?.detail || "Gagal menyimpan URL.", "error");
+        pushToast(body?.detail || "Gagal menyimpan service URL.", "error");
       }
     } finally {
       setBusyKey(null);
@@ -296,7 +322,7 @@ export default function FinanceAccountingSuitePage() {
       });
       const body = await res.json().catch(() => null);
       if (res.ok) {
-        pushToast(`Invoice ${invoiceNo} resmi dikirim (ISSUED). Jurnal AR-INV terposting & event invoice.issued dikirim ke CRM.`, "success");
+        pushToast(`Invoice ${invoiceNo} berhasil dikirim (Issued) dan masuk jurnal AR-INV.`, "success");
         await loadSummary(token, true);
       } else {
         pushToast(body?.detail?.message || body?.detail || "Gagal mengirim invoice.", "error");
@@ -320,8 +346,8 @@ export default function FinanceAccountingSuitePage() {
         setConfirmingInvoice(null);
         pushToast(
           body?.status === "PAID"
-            ? `Pembayaran ${invoiceNo} LUNAS (${formatIDR(amount)}, ref: ${bankReference}). Jurnal AR-PAY terposting & invoice.paid dikirim ke CRM.`
-            : `Pembayaran sebagian ${invoiceNo} (${formatIDR(amount)}) tercatat (PARTIALLY_PAID).`,
+            ? `Pembayaran ${invoiceNo} lunas (${formatIDR(amount)}, ref: ${bankReference}).`
+            : `Pembayaran sebagian ${invoiceNo} (${formatIDR(amount)}) tercatat (Partially Paid).`,
           "success"
         );
         await loadSummary(token, true);
@@ -350,7 +376,7 @@ export default function FinanceAccountingSuitePage() {
     a.download = `neraca-saldo-telconusa-${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
-    pushToast("Neraca Saldo berhasil diekspor ke CSV.", "info");
+    pushToast("Trial Balance berhasil di-export ke CSV.", "info");
   }
 
   async function payVendorBill(billNo: string) {
@@ -362,7 +388,7 @@ export default function FinanceAccountingSuitePage() {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (res.ok) {
-        pushToast(`Tagihan vendor ${billNo} dibayar! Jurnal AP-PAY terposting & event vendor.paid dikirim ke SCM.`, "success");
+        pushToast(`Vendor bill ${billNo} berhasil dibayar (AP-PAY).`, "success");
         await loadSummary(token, true);
       } else {
         pushToast("Gagal memproses pembayaran vendor.", "error");
@@ -382,11 +408,11 @@ export default function FinanceAccountingSuitePage() {
       });
       if (res.ok) {
         const json = await res.json();
-        pushToast(`Periode fiskal ${json.period_code} diubah menjadi ${json.status}.`, "info");
+        pushToast(`Fiscal period ${json.period_code} diubah ke ${json.status}.`, "info");
         await loadSummary(token, true);
       } else {
         const err = await res.json().catch(() => null);
-        pushToast(err?.detail || "Gagal mengubah status periode fiskal.", "error");
+        pushToast(err?.detail || "Gagal mengubah status fiscal period.", "error");
       }
     } finally {
       setBusyKey(null);
@@ -431,9 +457,21 @@ export default function FinanceAccountingSuitePage() {
     });
   }, [data, tbFilter, tbSearch]);
 
+  const periodOptions = useMemo(() => {
+    const codes = new Set<string>();
+    for (const fp of data?.fiscal_periods || []) {
+      if (fp?.period_code) codes.add(fp.period_code);
+    }
+    for (const ms of data?.monthly_summary || []) {
+      if (ms?.period_code) codes.add(ms.period_code);
+    }
+    return Array.from(codes).sort((a, b) => b.localeCompare(a));
+  }, [data]);
+
   const filteredInvoices = useMemo(() => {
     const q = arSearch.trim().toLowerCase();
     return (data?.invoices || []).filter((inv: any) => {
+      if (arPeriod !== "ALL" && inv.billing_period !== arPeriod) return false;
       if (arFilter === "PAID" && inv.status !== "PAID") return false;
       if (arFilter === "UNPAID" && inv.status === "PAID") return false;
       if (!q) return true;
@@ -444,7 +482,7 @@ export default function FinanceAccountingSuitePage() {
         String(inv.virtual_account).toLowerCase().includes(q)
       );
     });
-  }, [data, arFilter, arSearch]);
+  }, [data, arFilter, arPeriod, arSearch]);
 
   const filteredVendorBills = useMemo(() => {
     const q = apSearch.trim().toLowerCase();
@@ -461,6 +499,7 @@ export default function FinanceAccountingSuitePage() {
   const filteredJournals = useMemo(() => {
     const q = glSearch.trim().toLowerCase();
     return (data?.journals || []).filter((j: any) => {
+      if (glPeriod !== "ALL" && j.period_code !== glPeriod) return false;
       if (!q) return true;
       return (
         String(j.journal_no).toLowerCase().includes(q) ||
@@ -469,29 +508,39 @@ export default function FinanceAccountingSuitePage() {
         String(j.description).toLowerCase().includes(q)
       );
     });
-  }, [data, glSearch]);
+  }, [data, glPeriod, glSearch]);
+
+  const monthlySummary = useMemo(() => data?.monthly_summary || [], [data]);
+  const maxMonthlyBar = useMemo(
+    () =>
+      Math.max(
+        1,
+        ...monthlySummary.flatMap((m: any) => [Number(m.revenue_idr || 0), Number(m.expense_idr || 0)])
+      ),
+    [monthlySummary]
+  );
 
   const navGroups = [
     {
       label: "Utama",
       items: [
-        { id: "overview" as FinModule, label: "Ringkasan & Laporan", icon: IconOverview, badge: 0 },
+        { id: "overview" as FinModule, label: "Dashboard", icon: IconOverview, badge: 0 },
       ],
     },
     {
       label: "Operasional",
       items: [
-        { id: "ar" as FinModule, label: "Piutang (AR) & VA", icon: IconReceipt, badge: unpaidInvoicesCount },
-        { id: "ap" as FinModule, label: "Utang, Payroll & PO", icon: IconWallet, badge: apActionCount },
-        { id: "gl" as FinModule, label: "Buku Besar & Periode", icon: IconBook, badge: 0 },
-        { id: "budget" as FinModule, label: "Anggaran & Cost Center", icon: IconPie, badge: 0 },
+        { id: "ar" as FinModule, label: "Invoice & Piutang (AR)", icon: IconReceipt, badge: unpaidInvoicesCount },
+        { id: "ap" as FinModule, label: "Payroll, PO & Vendor (AP)", icon: IconWallet, badge: apActionCount },
+        { id: "gl" as FinModule, label: "General Ledger & Period", icon: IconBook, badge: 0 },
+        { id: "budget" as FinModule, label: "Budget & Cost Center", icon: IconPie, badge: 0 },
       ],
     },
     ...(["FINANCE_MANAGER", "DIRECTOR"].includes(user?.role)
       ? [
           {
             label: "Sistem",
-            items: [{ id: "koneksi" as FinModule, label: "Koneksi Layanan", icon: IconLink, badge: 0 }],
+            items: [{ id: "koneksi" as FinModule, label: "Service Endpoints", icon: IconLink, badge: 0 }],
           },
         ]
       : []),
@@ -536,7 +585,7 @@ export default function FinanceAccountingSuitePage() {
             {!collapsed && (
               <div className="min-w-0 border-l border-[#E6E9F0] pl-2.5">
                 <div className="font-display text-xs font-extrabold tracking-tight text-slate-900">Finance</div>
-                <div className="text-[11px] font-medium text-[#8790A2]">Treasury &amp; GL</div>
+                <div className="text-[11px] font-medium text-[#8790A2]">Accounting &amp; Treasury</div>
               </div>
             )}
           </div>
@@ -545,7 +594,7 @@ export default function FinanceAccountingSuitePage() {
               type="button"
               onClick={() => setCollapsed(true)}
               className="hidden h-8 w-8 place-items-center rounded-lg text-slate-400 hover:bg-[#F7F8FB] hover:text-slate-700 lg:grid cursor-pointer"
-              title="Ciutkan sidebar"
+              title="Collapse sidebar"
             >
               <IconPanelLeft />
             </button>
@@ -565,7 +614,7 @@ export default function FinanceAccountingSuitePage() {
               type="button"
               onClick={() => setCollapsed(false)}
               className="hidden h-8 w-8 place-items-center rounded-lg text-slate-400 hover:bg-[#F7F8FB] hover:text-slate-700 lg:grid cursor-pointer"
-              title="Lebarkan sidebar"
+              title="Expand sidebar"
             >
               <IconPanelLeft />
             </button>
@@ -629,7 +678,9 @@ export default function FinanceAccountingSuitePage() {
               </div>
               <div className="min-w-0 flex-1">
                 <div className="truncate text-xs font-bold text-slate-900">{user?.name || "Memuat..."}</div>
-                <div className="truncate font-mono-num text-[11px] text-[#8790A2]">{user?.role || "-"}</div>
+                <div className="truncate text-[11px] text-[#8790A2]">
+                  {ROLE_LABELS[user?.role] || user?.role || "-"}
+                </div>
               </div>
             </div>
           )}
@@ -637,13 +688,13 @@ export default function FinanceAccountingSuitePage() {
           <div className={`flex gap-1.5 ${collapsed ? "flex-col items-center" : ""}`}>
             <a
               href={buildEmployeeSsoUrl(token)}
-              title="Portal Karyawan Saya (ESS)"
+              title="Portal Karyawan (ESS)"
               className={`inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#E6E9F0] bg-white text-xs font-semibold text-slate-700 transition hover:bg-[#F7F8FB] hover:text-slate-900 ${
                 collapsed ? "h-9 w-9" : "flex-1 py-2"
               }`}
             >
               <IconUser className="h-3.5 w-3.5" />
-              {!collapsed && <span>Portal ESS</span>}
+              {!collapsed && <span>Portal Karyawan</span>}
             </a>
             <button
               type="button"
@@ -651,13 +702,13 @@ export default function FinanceAccountingSuitePage() {
                 clearAuth();
                 router.push("/login");
               }}
-              title="Keluar Akun"
+              title="Logout"
               className={`inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#E6E9F0] bg-white text-xs font-semibold text-slate-500 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 cursor-pointer ${
                 collapsed ? "h-9 w-9" : "px-3 py-2"
               }`}
             >
               <IconLogout className="h-3.5 w-3.5" />
-              {!collapsed && <span>Keluar</span>}
+              {!collapsed && <span>Logout</span>}
             </button>
           </div>
         </div>
@@ -707,7 +758,7 @@ export default function FinanceAccountingSuitePage() {
               className="inline-flex h-9 items-center gap-2 rounded-xl border border-[#E6E9F0] bg-white px-3 text-xs font-semibold text-slate-700 transition hover:bg-[#F7F8FB] disabled:opacity-60 cursor-pointer"
             >
               <IconRefresh className={`h-3.5 w-3.5 ${refreshing ? "animate-spin text-[#E11D2E]" : ""}`} />
-              <span className="hidden sm:inline">Muat Ulang</span>
+              <span className="hidden sm:inline">Refresh</span>
             </button>
           </div>
         </header>
@@ -721,10 +772,10 @@ export default function FinanceAccountingSuitePage() {
                   <IconAlert />
                 </span>
                 <div>
-                  <span className="font-bold">Menunggu Otorisasi Finance: </span>
+                  <span className="font-bold">Perlu Approval: </span>
                   {pendingPayroll.length > 0 && <span>{pendingPayroll.length} Payroll HRM</span>}
                   {pendingPayroll.length > 0 && pendingPos.length > 0 && <span> · </span>}
-                  {pendingPos.length > 0 && <span>{pendingPos.length} Purchase Order SCM</span>}
+                  {pendingPos.length > 0 && <span>{pendingPos.length} PO SCM</span>}
                 </div>
               </div>
               <button
@@ -732,7 +783,7 @@ export default function FinanceAccountingSuitePage() {
                 onClick={() => setTab("ap")}
                 className="rounded-xl bg-amber-600 px-3.5 py-1.5 text-xs font-bold text-white transition hover:bg-amber-700 cursor-pointer"
               >
-                Tinjau Sekarang →
+                Review Sekarang →
               </button>
             </div>
           )}
@@ -743,31 +794,31 @@ export default function FinanceAccountingSuitePage() {
               {
                 label: "Kas & Bank (1100)",
                 val: data ? formatIDR(data.kpis.cash_balance_idr) : "—",
-                sub: "Saldo likuiditas berjalan",
+                sub: "Saldo kas saat ini",
                 icon: IconWallet,
                 tile: "bg-sky-50 text-sky-600",
-                pill: "Dasar Akrual",
+                pill: "Cash",
               },
               {
-                label: "Total Pendapatan",
+                label: "Pendapatan",
                 val: data ? formatIDR(data.kpis.total_revenue_idr) : "—",
-                sub: `PPN 11% · ${(data?.invoices || []).length} invoice tercatat`,
+                sub: `PPN 11% · ${(data?.invoices || []).length} invoice`,
                 icon: IconTrendingUp,
                 tile: "bg-emerald-50 text-emerald-600",
-                pill: "SAK",
+                pill: "Revenue",
               },
               {
                 label: "Total Beban & HPP",
                 val: data ? formatIDR(data.kpis.total_expense_idr) : "—",
-                sub: `Rasio beban ${expenseRatio}% dari pendapatan`,
+                sub: revenue > 0 ? `${expenseRatio}% dari pendapatan` : "Belum ada pendapatan",
                 icon: IconTrendingDown,
                 tile: "bg-rose-50 text-rose-600",
                 pill: `${expenseRatio}%`,
               },
               {
-                label: "Laba Bersih Berjalan",
+                label: "Laba Bersih",
                 val: data ? formatIDR(data.kpis.net_profit_idr) : "—",
-                sub: `Margin bersih ${profitMargin}%`,
+                sub: `Net margin ${profitMargin}%`,
                 icon: IconScale,
                 tile: "bg-indigo-50 text-indigo-600",
                 pill: `${profitMargin >= 0 ? "+" : ""}${profitMargin}%`,
@@ -811,7 +862,7 @@ export default function FinanceAccountingSuitePage() {
               className="flex items-center justify-between rounded-2xl border border-[#E6E9F0] bg-white px-5 py-4 text-left shadow-[0_1px_2px_rgba(16,24,40,0.04)] transition hover:border-slate-300 cursor-pointer"
             >
               <div>
-                <div className="text-xs font-semibold text-[#5B6476]">Piutang Usaha Belum Tertagih (AR)</div>
+                <div className="text-xs font-semibold text-[#5B6476]">Outstanding Receivable (AR)</div>
                 <div className="mt-1 font-mono-num text-lg font-extrabold text-slate-900">
                   {data ? formatIDR(data.kpis.outstanding_ar_idr) : "—"}
                 </div>
@@ -819,7 +870,7 @@ export default function FinanceAccountingSuitePage() {
               <div className="flex items-center gap-2">
                 <StatusPill
                   status={unpaidInvoicesCount > 0 ? "UNPAID" : "PAID"}
-                  customLabel={unpaidInvoicesCount > 0 ? `${unpaidInvoicesCount} Invoice Aktif` : "Semua Lunas"}
+                  customLabel={unpaidInvoicesCount > 0 ? `${unpaidInvoicesCount} Unpaid` : "All Paid"}
                 />
               </div>
             </button>
@@ -830,7 +881,7 @@ export default function FinanceAccountingSuitePage() {
               className="flex items-center justify-between rounded-2xl border border-[#E6E9F0] bg-white px-5 py-4 text-left shadow-[0_1px_2px_rgba(16,24,40,0.04)] transition hover:border-slate-300 cursor-pointer"
             >
               <div>
-                <div className="text-xs font-semibold text-[#5B6476]">Utang Vendor Berjalan (AP)</div>
+                <div className="text-xs font-semibold text-[#5B6476]">Outstanding Payable (AP)</div>
                 <div className="mt-1 font-mono-num text-lg font-extrabold text-slate-900">
                   {data ? formatIDR(data.kpis.outstanding_ap_idr) : "—"}
                 </div>
@@ -838,7 +889,7 @@ export default function FinanceAccountingSuitePage() {
               <div className="flex items-center gap-2">
                 <StatusPill
                   status={apActionCount > 0 ? "PENDING" : "PAID"}
-                  customLabel={apActionCount > 0 ? `${apActionCount} Perlu Tindakan` : "Tidak Ada Antrean"}
+                  customLabel={apActionCount > 0 ? `${apActionCount} Pending` : "All Clear"}
                 />
               </div>
             </button>
@@ -847,20 +898,148 @@ export default function FinanceAccountingSuitePage() {
           {/* TAB: OVERVIEW */}
           {tab === "overview" && (
             <div className="animate-fade-in grid grid-cols-1 gap-6 xl:grid-cols-12">
+              {/* Multi-Month Performance Trend & Breakdown */}
+              {monthlySummary.length > 0 && (
+                <div className="rounded-2xl border border-[#E6E9F0] bg-white shadow-[0_1px_2px_rgba(16,24,40,0.04)] xl:col-span-12 overflow-hidden">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E6E9F0] px-5 py-4">
+                    <div>
+                      <h2 className="font-display text-sm font-bold text-slate-900">
+                        Performa Bulanan (Monthly Summary)
+                      </h2>
+                      <p className="text-xs text-[#8790A2]">
+                        Perbandingan Revenue vs Expense tiap bulan · klik baris untuk buka jurnal periode tersebut
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-4 text-[11px] font-semibold text-[#5B6476]">
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="h-2.5 w-2.5 rounded-sm bg-emerald-500" /> Revenue
+                      </span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="h-2.5 w-2.5 rounded-sm bg-[#E11D2E]" /> Expense &amp; HPP
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Visual Paired Bars */}
+                  <div className="grid grid-cols-2 gap-3 border-b border-[#E6E9F0] bg-[#F7F8FB]/70 px-5 py-4 sm:grid-cols-5">
+                    {monthlySummary.map((m: any) => {
+                      const revPct = m.revenue_idr > 0 ? Math.max(8, Math.round((m.revenue_idr / maxMonthlyBar) * 100)) : 0;
+                      const expPct = m.expense_idr > 0 ? Math.max(8, Math.round((m.expense_idr / maxMonthlyBar) * 100)) : 0;
+                      return (
+                        <button
+                          key={m.period_code}
+                          type="button"
+                          onClick={() => {
+                            setGlPeriod(m.period_code);
+                            setTab("gl");
+                          }}
+                          className="rounded-xl border border-[#E6E9F0] bg-white p-3 text-left transition hover:border-slate-300 cursor-pointer"
+                        >
+                          <div className="flex items-center justify-between gap-1 text-[11px]">
+                            <span className="font-mono-num font-bold text-slate-900">
+                              {formatPeriodLabel(m.period_code)}
+                            </span>
+                            <span className="font-mono-num text-[10px] text-[#8790A2]">{m.journal_count} JE</span>
+                          </div>
+                          <div className="mt-3 flex h-20 items-end gap-2 px-1">
+                            <div className="flex h-full flex-1 flex-col justify-end">
+                              <div
+                                className="w-full rounded-t-md bg-emerald-500 transition-all"
+                                style={{ height: `${revPct}%` }}
+                                title={`Revenue: ${formatIDR(m.revenue_idr)}`}
+                              />
+                            </div>
+                            <div className="flex h-full flex-1 flex-col justify-end">
+                              <div
+                                className="w-full rounded-t-md bg-[#E11D2E] transition-all"
+                                style={{ height: `${expPct}%` }}
+                                title={`Expense: ${formatIDR(m.expense_idr)}`}
+                              />
+                            </div>
+                          </div>
+                          <div className="mt-2.5 flex items-center justify-between text-[11px]">
+                            <span className="text-[#8790A2]">Net</span>
+                            <span
+                              className={`font-mono-num font-bold ${
+                                m.net_profit_idr >= 0 ? "text-emerald-700" : "text-rose-600"
+                              }`}
+                            >
+                              {formatIDR(m.net_profit_idr)}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Detailed Monthly Breakdown Table */}
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead className="bg-[#F7F8FB] text-[#5B6476]">
+                        <tr className="border-b border-[#E6E9F0]">
+                          <th className="px-4 py-2.5 text-left font-semibold">Periode</th>
+                          <th className="px-4 py-2.5 text-left font-semibold">Status</th>
+                          <th className="px-4 py-2.5 text-right font-semibold">Invoice</th>
+                          <th className="px-4 py-2.5 text-right font-semibold">Revenue</th>
+                          <th className="px-4 py-2.5 text-right font-semibold">Expense &amp; HPP</th>
+                          <th className="px-4 py-2.5 text-right font-semibold">Laba Bersih</th>
+                          <th className="px-4 py-2.5 text-right font-semibold">Jurnal</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#E6E9F0]">
+                        {monthlySummary.map((m: any) => (
+                          <tr
+                            key={m.period_code}
+                            onClick={() => {
+                              setGlPeriod(m.period_code);
+                              setTab("gl");
+                            }}
+                            className="transition hover:bg-[#F7F8FB] cursor-pointer"
+                          >
+                            <td className="px-4 py-2.5 font-mono-num font-bold text-slate-900">
+                              {formatPeriodLabel(m.period_code)}
+                              <span className="ml-1.5 text-[11px] font-normal text-[#8790A2]">({m.period_code})</span>
+                            </td>
+                            <td className="px-4 py-2.5">
+                              <StatusPill status={m.status} />
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono-num text-slate-700">{m.invoice_count}</td>
+                            <td className="px-4 py-2.5 text-right font-mono-num font-semibold text-emerald-700">
+                              {formatIDR(m.revenue_idr)}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono-num font-semibold text-rose-600">
+                              {formatIDR(m.expense_idr)}
+                            </td>
+                            <td
+                              className={`px-4 py-2.5 text-right font-mono-num font-bold ${
+                                m.net_profit_idr >= 0 ? "text-slate-900" : "text-rose-600"
+                              }`}
+                            >
+                              {formatIDR(m.net_profit_idr)}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono-num text-slate-600">{m.journal_count}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
               {/* Income Statement Summary */}
               <div className="rounded-2xl border border-[#E6E9F0] bg-white p-6 shadow-[0_1px_2px_rgba(16,24,40,0.04)] xl:col-span-4 h-fit space-y-5">
                 <div className="flex items-center justify-between">
                   <div>
-                    <h2 className="font-display text-sm font-bold text-slate-900">Ringkasan Laba Rugi (SAK)</h2>
-                    <p className="text-xs text-[#8790A2]">Periode berjalan 2026</p>
+                    <h2 className="font-display text-sm font-bold text-slate-900">Laba Rugi (Income Statement)</h2>
+                    <p className="text-xs text-[#8790A2]">Tahun berjalan 2026</p>
                   </div>
-                  <StatusPill status="POSTED" customLabel="Akrual" />
+                  <StatusPill status="POSTED" customLabel="Auto" />
                 </div>
 
                 {/* Visual Ratio Bar */}
                 <div className="space-y-2 rounded-xl bg-[#F7F8FB] p-4">
                   <div className="flex items-center justify-between text-xs font-semibold">
-                    <span className="text-[#5B6476]">Komposisi Pendapatan vs Beban</span>
+                    <span className="text-[#5B6476]">Revenue vs Expense</span>
                     <span className="font-mono-num text-slate-900">Margin {profitMargin}%</span>
                   </div>
                   <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-slate-200/80">
@@ -887,15 +1066,15 @@ export default function FinanceAccountingSuitePage() {
 
                 <div className="space-y-3 text-xs">
                   <div className="flex items-center justify-between py-1">
-                    <span className="text-[#5B6476]">Pendapatan Usaha</span>
+                    <span className="text-[#5B6476]">Total Pendapatan</span>
                     <span className="font-mono-num font-bold text-emerald-700">{data ? formatIDR(revenue) : "—"}</span>
                   </div>
                   <div className="flex items-center justify-between border-t border-[#E6E9F0] pt-3">
-                    <span className="text-[#5B6476]">Beban Komisi, Penyusutan &amp; Ops</span>
+                    <span className="text-[#5B6476]">Total Beban &amp; HPP</span>
                     <span className="font-mono-num font-bold text-rose-600">-{data ? formatIDR(expense) : "—"}</span>
                   </div>
                   <div className="flex items-center justify-between border-t border-slate-200 pt-3.5 text-sm font-extrabold">
-                    <span className="text-slate-900">Laba Periode Berjalan</span>
+                    <span className="text-slate-900">Laba Bersih</span>
                     <span className="font-mono-num text-[#E11D2E]">{data ? formatIDR(netProfit) : "—"}</span>
                   </div>
                 </div>
@@ -905,7 +1084,7 @@ export default function FinanceAccountingSuitePage() {
               <div className="rounded-2xl border border-[#E6E9F0] bg-white shadow-[0_1px_2px_rgba(16,24,40,0.04)] xl:col-span-8 overflow-hidden">
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E6E9F0] px-5 py-4">
                   <div>
-                    <h2 className="font-display text-sm font-bold text-slate-900">Neraca Saldo (Trial Balance)</h2>
+                    <h2 className="font-display text-sm font-bold text-slate-900">Trial Balance</h2>
                     {data?.trial_balance && (
                       <p className="mt-0.5 font-mono-num text-xs text-emerald-700 font-semibold">
                         Total Debit = Kredit = {formatIDR(data.trial_balance.total_debit)}
@@ -918,7 +1097,7 @@ export default function FinanceAccountingSuitePage() {
                       <input
                         value={tbSearch}
                         onChange={(e) => setTbSearch(e.target.value)}
-                        placeholder="Cari kode atau akun..."
+                        placeholder="Cari kode atau nama akun..."
                         className="h-9 w-48 rounded-xl border border-[#E6E9F0] bg-[#F7F8FB] pl-8 pr-3 text-xs outline-none transition focus:border-[#E11D2E] focus:bg-white"
                       />
                     </div>
@@ -928,18 +1107,20 @@ export default function FinanceAccountingSuitePage() {
                       className="h-9 rounded-xl border border-[#E6E9F0] bg-white px-3 text-xs font-semibold text-slate-700 outline-none focus:border-[#E11D2E]"
                     >
                       <option value="ALL">Semua Tipe</option>
-                      <option value="ASSET">Aset</option>
-                      <option value="LIABILITY">Liabilitas</option>
-                      <option value="EQUITY">Ekuitas</option>
-                      <option value="REVENUE">Pendapatan</option>
-                      <option value="EXPENSE">Beban</option>
+                      <option value="ASSET">Asset</option>
+                      <option value="CONTRA_ASSET">Contra Asset</option>
+                      <option value="LIABILITY">Liability</option>
+                      <option value="EQUITY">Equity</option>
+                      <option value="REVENUE">Revenue</option>
+                      <option value="COGS">COGS</option>
+                      <option value="EXPENSE">Expense</option>
                     </select>
                     <button
                       type="button"
                       onClick={exportTrialBalanceCsv}
                       className="h-9 rounded-xl border border-[#E6E9F0] bg-white px-3 text-xs font-semibold text-slate-700 transition hover:bg-[#F7F8FB] cursor-pointer"
                     >
-                      Ekspor CSV
+                      Export CSV
                     </button>
                   </div>
                 </div>
@@ -974,7 +1155,7 @@ export default function FinanceAccountingSuitePage() {
                       {filteredTrialBalance.length === 0 && (
                         <tr>
                           <td colSpan={5} className="px-4 py-8 text-center text-[#8790A2]">
-                            Tidak ada akun yang cocok dengan filter.
+                            Tidak ada akun yang cocok.
                           </td>
                         </tr>
                       )}
@@ -983,7 +1164,7 @@ export default function FinanceAccountingSuitePage() {
                       <tfoot className="bg-[#0F172A] font-mono-num font-bold text-white">
                         <tr>
                           <td colSpan={3} className="px-4 py-3.5 text-right text-[11px] uppercase tracking-wider text-slate-300">
-                            Total Neraca Saldo
+                            Total Trial Balance
                           </td>
                           <td className="px-4 py-3.5 text-right">{formatIDR(data.trial_balance.total_debit)}</td>
                           <td className="px-4 py-3.5 text-right">{formatIDR(data.trial_balance.total_credit)}</td>
@@ -1028,27 +1209,39 @@ export default function FinanceAccountingSuitePage() {
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E6E9F0] px-5 py-4">
                   <div>
                     <h2 className="font-display text-sm font-bold text-slate-900">
-                      Daftar Invoice Pelanggan (AR) &amp; Virtual Account
+                      Daftar Invoice (AR)
                     </h2>
                     <p className="text-xs text-[#8790A2]">
-                      Verifikasi pembayaran VA otomatis memposting jurnal AR-PAY dan komisi referral.
+                      Pembayaran yang dikonfirmasi otomatis masuk ke jurnal AR-PAY &amp; komisi referral.
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={arPeriod}
+                      onChange={(e) => setArPeriod(e.target.value)}
+                      className="h-9 rounded-xl border border-[#E6E9F0] bg-white px-3 text-xs font-semibold text-slate-700 outline-none focus:border-[#E11D2E]"
+                    >
+                      <option value="ALL">Semua Periode</option>
+                      {periodOptions.map((p) => (
+                        <option key={p} value={p}>
+                          {formatPeriodLabel(p)}
+                        </option>
+                      ))}
+                    </select>
                     <div className="relative">
                       <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                       <input
                         value={arSearch}
                         onChange={(e) => setArSearch(e.target.value)}
-                        placeholder="Cari invoice, order, VA..."
+                        placeholder="Cari invoice, order, atau VA..."
                         className="h-9 w-52 rounded-xl border border-[#E6E9F0] bg-[#F7F8FB] pl-8 pr-3 text-xs outline-none transition focus:border-[#E11D2E] focus:bg-white"
                       />
                     </div>
                     <div className="inline-flex rounded-xl border border-[#E6E9F0] bg-[#F7F8FB] p-0.5 text-xs font-semibold">
                       {[
                         { id: "ALL", label: "Semua" },
-                        { id: "UNPAID", label: "Belum Bayar" },
-                        { id: "PAID", label: "Lunas" },
+                        { id: "UNPAID", label: "Unpaid" },
+                        { id: "PAID", label: "Paid" },
                       ].map((f) => (
                         <button
                           key={f.id}
@@ -1069,14 +1262,14 @@ export default function FinanceAccountingSuitePage() {
                   <table className="w-full text-xs">
                     <thead className="bg-[#F7F8FB] text-[#5B6476]">
                       <tr className="border-b border-[#E6E9F0]">
-                        <th className="px-4 py-3 text-left font-semibold">Invoice</th>
-                        <th className="px-4 py-3 text-left font-semibold">Order</th>
+                        <th className="px-4 py-3 text-left font-semibold">Invoice No.</th>
+                        <th className="px-4 py-3 text-left font-semibold">Order No.</th>
                         <th className="px-4 py-3 text-left font-semibold">Pelanggan</th>
                         <th className="px-4 py-3 text-left font-semibold">Virtual Account</th>
                         <th className="px-4 py-3 text-right font-semibold">Total</th>
-                        <th className="px-4 py-3 text-right font-semibold">Terbayar</th>
+                        <th className="px-4 py-3 text-right font-semibold">Paid</th>
                         <th className="px-4 py-3 text-left font-semibold">Status</th>
-                        <th className="px-4 py-3 text-right font-semibold">Aksi (AR)</th>
+                        <th className="px-4 py-3 text-right font-semibold">Action</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#E6E9F0]">
@@ -1085,7 +1278,12 @@ export default function FinanceAccountingSuitePage() {
                         const remaining = Math.max(0, Number(inv.total || 0) - paid);
                         return (
                           <tr key={inv.invoice_no} className="transition hover:bg-[#F7F8FB]">
-                            <td className="px-4 py-3 font-mono-num font-bold text-slate-900">{inv.invoice_no}</td>
+                            <td className="px-4 py-3 font-mono-num font-bold text-slate-900">
+                              {inv.invoice_no}
+                              <div className="text-[10px] font-normal text-[#8790A2]">
+                                {formatPeriodLabel(inv.billing_period)}
+                              </div>
+                            </td>
                             <td className="px-4 py-3 font-mono-num text-slate-600">{inv.order_no}</td>
                             <td className="px-4 py-3 font-medium text-slate-800">{inv.customer_name}</td>
                             <td className="px-4 py-3 font-mono-num text-slate-600">{inv.virtual_account}</td>
@@ -1107,10 +1305,10 @@ export default function FinanceAccountingSuitePage() {
                             <td className="px-4 py-3 text-right">
                               {inv.status === "PAID" ? (
                                 <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
-                                  <IconCheck className="h-3.5 w-3.5" /> Terverifikasi
+                                  <IconCheck className="h-3.5 w-3.5" /> Verified
                                 </span>
                               ) : !canManageAr ? (
-                                <span className="text-[11px] text-[#8790A2]">Khusus AR / Manajer</span>
+                                <span className="text-[11px] text-[#8790A2]">Khusus Staf AR / Manajer</span>
                               ) : inv.status === "DRAFT" ? (
                                 <button
                                   type="button"
@@ -1137,7 +1335,7 @@ export default function FinanceAccountingSuitePage() {
                       {filteredInvoices.length === 0 && (
                         <tr>
                           <td colSpan={8} className="px-4 py-8 text-center text-[#8790A2]">
-                            Tidak ada invoice yang cocok.
+                            Belum ada invoice.
                           </td>
                         </tr>
                       )}
@@ -1155,12 +1353,12 @@ export default function FinanceAccountingSuitePage() {
               <div className="rounded-2xl border border-[#E6E9F0] bg-white shadow-[0_1px_2px_rgba(16,24,40,0.04)] overflow-hidden">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E6E9F0] px-5 py-4">
                   <div>
-                    <h2 className="font-display text-sm font-bold text-slate-900">Persetujuan Payroll dari HRM</h2>
-                    <p className="text-xs text-[#8790A2]">Setujui untuk mencairkan gaji &amp; menerbitkan slip gaji di HRM, atau tolak untuk revisi.</p>
+                    <h2 className="font-display text-sm font-bold text-slate-900">Approval Payroll (HRM)</h2>
+                    <p className="text-xs text-[#8790A2]">Approve untuk bayar gaji &amp; terbitkan slip di HRM, atau Reject untuk revisi.</p>
                   </div>
                   <StatusPill
                     status={pendingPayroll.length > 0 ? "PENDING" : "APPROVED"}
-                    customLabel={`${pendingPayroll.length} Menunggu`}
+                    customLabel={`${pendingPayroll.length} Pending`}
                   />
                 </div>
                 <div className="overflow-x-auto">
@@ -1168,10 +1366,10 @@ export default function FinanceAccountingSuitePage() {
                     <thead className="bg-[#F7F8FB] text-[#5B6476]">
                       <tr className="border-b border-[#E6E9F0]">
                         <th className="px-4 py-3 text-left font-semibold">Periode</th>
-                        <th className="px-4 py-3 text-left font-semibold">Jurnal Beban</th>
-                        <th className="px-4 py-3 text-right font-semibold">Gaji Bruto</th>
-                        <th className="px-4 py-3 text-right font-semibold">Gaji Bersih Dibayar</th>
-                        <th className="px-4 py-3 text-right font-semibold">Aksi</th>
+                        <th className="px-4 py-3 text-left font-semibold">Journal No.</th>
+                        <th className="px-4 py-3 text-right font-semibold">Gross Pay</th>
+                        <th className="px-4 py-3 text-right font-semibold">Net Pay</th>
+                        <th className="px-4 py-3 text-right font-semibold">Action</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#E6E9F0]">
@@ -1190,7 +1388,7 @@ export default function FinanceAccountingSuitePage() {
                                   onClick={() => decidePayroll(p.payroll_run_id, "approve")}
                                   className="rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
                                 >
-                                  Setujui &amp; Bayar
+                                  Approve &amp; Pay
                                 </button>
                                 <button
                                   type="button"
@@ -1198,7 +1396,7 @@ export default function FinanceAccountingSuitePage() {
                                   onClick={() => setRejectingRunId(p.payroll_run_id)}
                                   className="rounded-xl border border-[#E6E9F0] bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 cursor-pointer"
                                 >
-                                  Tolak
+                                  Reject
                                 </button>
                               </div>
                             ) : (
@@ -1210,7 +1408,7 @@ export default function FinanceAccountingSuitePage() {
                       {pendingPayroll.length === 0 && (
                         <tr>
                           <td colSpan={5} className="px-4 py-8 text-center text-[#8790A2]">
-                            Tidak ada payroll HRM yang menunggu otorisasi Finance.
+                            Tidak ada payroll yang menunggu approval.
                           </td>
                         </tr>
                       )}
@@ -1223,24 +1421,24 @@ export default function FinanceAccountingSuitePage() {
               <div className="rounded-2xl border border-[#E6E9F0] bg-white shadow-[0_1px_2px_rgba(16,24,40,0.04)] overflow-hidden">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E6E9F0] px-5 py-4">
                   <div>
-                    <h2 className="font-display text-sm font-bold text-slate-900">Persetujuan Purchase Order (SCM)</h2>
-                    <p className="text-xs text-[#8790A2]">Otorisasi pengadaan barang &amp; perangkat ONT dari divisi SCM.</p>
+                    <h2 className="font-display text-sm font-bold text-slate-900">Approval Purchase Order (SCM)</h2>
+                    <p className="text-xs text-[#8790A2]">Setujui atau tolak pengajuan PO dari divisi SCM.</p>
                   </div>
                   <StatusPill
                     status={pendingPos.length > 0 ? "PENDING" : "APPROVED"}
-                    customLabel={`${pendingPos.length} PO Menunggu`}
+                    customLabel={`${pendingPos.length} Pending`}
                   />
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs">
                     <thead className="bg-[#F7F8FB] text-[#5B6476]">
                       <tr className="border-b border-[#E6E9F0]">
-                        <th className="px-4 py-3 text-left font-semibold">No. PO</th>
-                        <th className="px-4 py-3 text-left font-semibold">No. PR</th>
+                        <th className="px-4 py-3 text-left font-semibold">PO No.</th>
+                        <th className="px-4 py-3 text-left font-semibold">PR No.</th>
                         <th className="px-4 py-3 text-left font-semibold">Vendor</th>
-                        <th className="px-4 py-3 text-right font-semibold">Nilai PO</th>
-                        <th className="px-4 py-3 text-left font-semibold">Rantai Persetujuan</th>
-                        <th className="px-4 py-3 text-right font-semibold">Aksi</th>
+                        <th className="px-4 py-3 text-right font-semibold">Total PO</th>
+                        <th className="px-4 py-3 text-left font-semibold">Approver</th>
+                        <th className="px-4 py-3 text-right font-semibold">Action</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#E6E9F0]">
@@ -1255,39 +1453,39 @@ export default function FinanceAccountingSuitePage() {
                               {(po.required_roles || []).map((role: string, idx: number) => (
                                 <span
                                   key={`${po.po_no}-${role}-${idx}`}
-                                  className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 font-mono-num text-[10px] font-semibold text-slate-700"
+                                  className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-700"
                                 >
-                                  {role}
+                                  {ROLE_LABELS[role] || role}
                                 </span>
                               ))}
                             </div>
                           </td>
                           <td className="px-4 py-3 text-right">
                             <div className="inline-flex items-center gap-2">
-                              <button
-                                type="button"
-                                disabled={busyKey === `po-${po.po_no}`}
-                                onClick={() => decidePo(po.po_no, "approve")}
-                                className="rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
-                              >
-                                Setujui
-                              </button>
-                              <button
-                                type="button"
-                                disabled={busyKey === `po-${po.po_no}`}
-                                onClick={() => decidePo(po.po_no, "reject")}
-                                className="rounded-xl border border-[#E6E9F0] bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 cursor-pointer"
-                              >
-                                Tolak
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
+                                <button
+                                  type="button"
+                                  disabled={busyKey === `po-${po.po_no}`}
+                                  onClick={() => decidePo(po.po_no, "approve")}
+                                  className="rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                                >
+                                  Approve
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busyKey === `po-${po.po_no}`}
+                                  onClick={() => decidePo(po.po_no, "reject")}
+                                  className="rounded-xl border border-[#E6E9F0] bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 cursor-pointer"
+                                >
+                                  Reject
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
                       {pendingPos.length === 0 && (
                         <tr>
                           <td colSpan={6} className="px-4 py-8 text-center text-[#8790A2]">
-                            Tidak ada PO yang menunggu persetujuan Finance.
+                            Tidak ada PO yang menunggu approval.
                           </td>
                         </tr>
                       )}
@@ -1301,16 +1499,16 @@ export default function FinanceAccountingSuitePage() {
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E6E9F0] px-5 py-4">
                   <div>
                     <h2 className="font-display text-sm font-bold text-slate-900">
-                      Tagihan Vendor (AP) &amp; Three-Way Match
+                      Vendor Bills (AP) &amp; 3-Way Match
                     </h2>
-                    <p className="text-xs text-[#8790A2]">Toleransi selisih otomatis 2% antara PO, Goods Receipt, dan Tagihan.</p>
+                    <p className="text-xs text-[#8790A2]">Tagihan bisa dibayar setelah Goods Receipt diterima SCM (3-Way Match).</p>
                   </div>
                   <div className="relative">
                     <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
                     <input
                       value={apSearch}
                       onChange={(e) => setApSearch(e.target.value)}
-                      placeholder="Cari bill, PO, vendor..."
+                      placeholder="Cari bill, PO, atau vendor..."
                       className="h-9 w-52 rounded-xl border border-[#E6E9F0] bg-[#F7F8FB] pl-8 pr-3 text-xs outline-none transition focus:border-[#E11D2E] focus:bg-white"
                     />
                   </div>
@@ -1320,14 +1518,14 @@ export default function FinanceAccountingSuitePage() {
                     <thead className="bg-[#F7F8FB] text-[#5B6476]">
                       <tr className="border-b border-[#E6E9F0]">
                         <th className="px-4 py-3 text-left font-semibold">Bill No.</th>
-                        <th className="px-4 py-3 text-left font-semibold">PO Ref</th>
+                        <th className="px-4 py-3 text-left font-semibold">PO No.</th>
                         <th className="px-4 py-3 text-left font-semibold">Vendor</th>
                         <th className="px-4 py-3 text-right font-semibold">Subtotal</th>
                         <th className="px-4 py-3 text-right font-semibold">PPN</th>
                         <th className="px-4 py-3 text-right font-semibold">Total</th>
                         <th className="px-4 py-3 text-left font-semibold">3-Way Match</th>
                         <th className="px-4 py-3 text-left font-semibold">Status</th>
-                        <th className="px-4 py-3 text-right font-semibold">Aksi</th>
+                        <th className="px-4 py-3 text-right font-semibold">Action</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#E6E9F0]">
@@ -1348,10 +1546,10 @@ export default function FinanceAccountingSuitePage() {
                           <td className="px-4 py-3 text-right">
                             {b.status === "PAID" ? (
                               <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
-                                <IconCheck className="h-3.5 w-3.5" /> Terbayar
+                                <IconCheck className="h-3.5 w-3.5" /> Paid
                               </span>
                             ) : !canManageAp ? (
-                              <span className="text-[11px] text-[#8790A2]">Khusus AP / Manajer</span>
+                              <span className="text-[11px] text-[#8790A2]">Khusus Staf AP / Manajer</span>
                             ) : (
                               <button
                                 type="button"
@@ -1368,7 +1566,7 @@ export default function FinanceAccountingSuitePage() {
                       {filteredVendorBills.length === 0 && (
                         <tr>
                           <td colSpan={9} className="px-4 py-8 text-center text-[#8790A2]">
-                            Belum ada tagihan vendor yang cocok.
+                            Belum ada vendor bill.
                           </td>
                         </tr>
                       )}
@@ -1385,17 +1583,31 @@ export default function FinanceAccountingSuitePage() {
               <div className="rounded-2xl border border-[#E6E9F0] bg-white shadow-[0_1px_2px_rgba(16,24,40,0.04)] xl:col-span-8 overflow-hidden">
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E6E9F0] px-5 py-4">
                   <div>
-                    <h2 className="font-display text-sm font-bold text-slate-900">Buku Besar &amp; Jurnal Otomatis</h2>
-                    <p className="text-xs text-[#8790A2]">Klik baris jurnal untuk melihat rincian Debit / Kredit.</p>
+                    <h2 className="font-display text-sm font-bold text-slate-900">General Ledger (Jurnal Otomatis)</h2>
+                    <p className="text-xs text-[#8790A2]">Klik baris jurnal untuk lihat detail Debit &amp; Kredit.</p>
                   </div>
-                  <div className="relative">
-                    <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-                    <input
-                      value={glSearch}
-                      onChange={(e) => setGlSearch(e.target.value)}
-                      placeholder="Cari jurnal, rule, sumber..."
-                      className="h-9 w-56 rounded-xl border border-[#E6E9F0] bg-[#F7F8FB] pl-8 pr-3 text-xs outline-none transition focus:border-[#E11D2E] focus:bg-white"
-                    />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={glPeriod}
+                      onChange={(e) => setGlPeriod(e.target.value)}
+                      className="h-9 rounded-xl border border-[#E6E9F0] bg-white px-3 text-xs font-semibold text-slate-700 outline-none focus:border-[#E11D2E]"
+                    >
+                      <option value="ALL">Semua Periode</option>
+                      {periodOptions.map((p) => (
+                        <option key={p} value={p}>
+                          {formatPeriodLabel(p)}
+                        </option>
+                      ))}
+                    </select>
+                    <div className="relative">
+                      <IconSearch className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                      <input
+                        value={glSearch}
+                        onChange={(e) => setGlSearch(e.target.value)}
+                        placeholder="Cari journal no., rule, atau keterangan..."
+                        className="h-9 w-56 rounded-xl border border-[#E6E9F0] bg-[#F7F8FB] pl-8 pr-3 text-xs outline-none transition focus:border-[#E11D2E] focus:bg-white"
+                      />
+                    </div>
                   </div>
                 </div>
 
@@ -1414,6 +1626,7 @@ export default function FinanceAccountingSuitePage() {
                           <div className="min-w-0">
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="font-mono-num text-xs font-bold text-slate-900">{j.journal_no}</span>
+                              <span className="font-mono-num text-[11px] text-[#5B6476]">{j.entry_date}</span>
                               <span className="rounded-md bg-rose-50 px-2 py-0.5 font-mono-num text-[10px] font-bold text-[#E11D2E]">
                                 {j.rule_code}
                               </span>
@@ -1481,9 +1694,9 @@ export default function FinanceAccountingSuitePage() {
               {/* Fiscal Period Locks */}
               <div className="rounded-2xl border border-[#E6E9F0] bg-white p-5 shadow-[0_1px_2px_rgba(16,24,40,0.04)] xl:col-span-4 h-fit space-y-4">
                 <div>
-                  <h2 className="font-display text-sm font-bold text-slate-900">Kontrol Periode Fiskal</h2>
+                  <h2 className="font-display text-sm font-bold text-slate-900">Fiscal Period</h2>
                   <p className="mt-0.5 text-xs text-[#8790A2]">
-                    Periode terkunci (LOCKED) menolak posting jurnal baru untuk menjaga integritas tutup buku.
+                    Periode yang di-lock otomatis menolak posting jurnal baru.
                   </p>
                 </div>
                 <div className="space-y-2.5">
@@ -1516,7 +1729,7 @@ export default function FinanceAccountingSuitePage() {
                             onClick={() => togglePeriod(fp.period_code)}
                             className="rounded-xl border border-[#D5DBE6] bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
                           >
-                            {locked ? "Buka" : "Kunci"}
+                            {locked ? "Unlock" : "Lock"}
                           </button>
                         ) : (
                           <span className="text-[11px] text-[#8790A2]">Read-only</span>
@@ -1535,9 +1748,9 @@ export default function FinanceAccountingSuitePage() {
               <div className="rounded-2xl border border-[#E6E9F0] bg-white p-6 shadow-[0_1px_2px_rgba(16,24,40,0.04)] xl:col-span-7 space-y-5">
                 <div>
                   <h2 className="font-display text-sm font-bold text-slate-900">
-                    Serapan Anggaran per Cost Center (2026)
+                    Budget &amp; Cost Center (2026)
                   </h2>
-                  <p className="text-xs text-[#8790A2]">Komitmen PO + Realisasi aktual terhadap pagu tahunan.</p>
+                  <p className="text-xs text-[#8790A2]">Pemakaian budget (Committed PO + Realized) terhadap alokasi tahunan.</p>
                 </div>
 
                 <div className="space-y-4">
@@ -1571,10 +1784,10 @@ export default function FinanceAccountingSuitePage() {
               <div className="rounded-2xl border border-[#E6E9F0] bg-white p-6 shadow-[0_1px_2px_rgba(16,24,40,0.04)] xl:col-span-5 h-fit space-y-4">
                 <div>
                   <h2 className="font-display text-sm font-bold text-slate-900">
-                    Simulator API Cek Anggaran
+                    Cek Budget (API Simulator)
                   </h2>
                   <p className="text-xs text-[#8790A2]">
-                    Menguji endpoint <code className="font-mono-num">POST /api/v1/budgets/check</code> yang dipakai SCM &amp; HRM.
+                    Tes ketersediaan sisa budget sebelum membuat pengajuan belanja.
                   </p>
                 </div>
 
@@ -1594,7 +1807,7 @@ export default function FinanceAccountingSuitePage() {
                   </div>
 
                   <div>
-                    <label className="mb-1.5 block text-xs font-semibold text-slate-700">Nominal Pengajuan (IDR)</label>
+                    <label className="mb-1.5 block text-xs font-semibold text-slate-700">Nominal Pengajuan (Rp)</label>
                     <input
                       type="number"
                       value={simAmount}
@@ -1620,7 +1833,7 @@ export default function FinanceAccountingSuitePage() {
                     disabled={busyKey === "sim-budget"}
                     className="w-full rounded-xl bg-[#0F172A] py-2.5 text-xs font-bold text-white transition hover:bg-[#E11D2E] disabled:opacity-50 cursor-pointer"
                   >
-                    {busyKey === "sim-budget" ? "Menguji..." : "Uji Ketersediaan Anggaran"}
+                    {busyKey === "sim-budget" ? "Mengecek..." : "Cek Budget"}
                   </button>
                 </form>
 
@@ -1633,11 +1846,11 @@ export default function FinanceAccountingSuitePage() {
                     }`}
                   >
                     <div className="flex items-center justify-between font-bold">
-                      <span>Status Pagu</span>
+                      <span>Status Budget</span>
                       <StatusPill status={simResult.approved ? "APPROVED" : "REJECTED"} />
                     </div>
                     <div className="mt-2 font-mono-num text-xs">
-                      Sisa anggaran setelah pengajuan: <strong>{formatIDR(simResult.remaining)}</strong>
+                      Sisa budget saat ini: <strong>{formatIDR(simResult.remaining)}</strong>
                     </div>
                   </div>
                 )}
@@ -1649,17 +1862,17 @@ export default function FinanceAccountingSuitePage() {
           {tab === "koneksi" && (
             <div className="animate-fade-in max-w-3xl rounded-2xl border border-[#E6E9F0] bg-white p-6 shadow-[0_1px_2px_rgba(16,24,40,0.04)] space-y-5">
               <div>
-                <h2 className="font-display text-sm font-bold text-slate-900">Base URL Layanan Mitra</h2>
+                <h2 className="font-display text-sm font-bold text-slate-900">Service Endpoints</h2>
                 <p className="mt-0.5 text-xs text-[#8790A2]">
-                  Isi alamat ngrok / Cloudflare tunnel milik CRM, HRM, dan SCM. Berlaku langsung tanpa restart container.
+                  Isi URL server (lokal / ngrok) untuk CRM, HRM, dan SCM. Langsung aktif tanpa restart.
                 </p>
               </div>
 
               <div className="space-y-3">
                 {[
-                  { name: "crm", label: "CRM API", desc: "Sinkronisasi invoice & event pelanggan" },
-                  { name: "hrm", label: "HRM API", desc: "Autentikasi SSO & status pembayaran payroll" },
-                  { name: "scm", label: "SCM API", desc: "Persetujuan PO & notifikasi vendor.paid" },
+                  { name: "crm", label: "CRM API", desc: "Sinkronisasi invoice & data order pelanggan" },
+                  { name: "hrm", label: "HRM API", desc: "Login karyawan (SSO) & approval payroll" },
+                  { name: "scm", label: "SCM API", desc: "Approval PO & notifikasi pembayaran vendor" },
                 ].map((svc) => {
                   const test = endpointTests[svc.name];
                   return (
@@ -1689,7 +1902,7 @@ export default function FinanceAccountingSuitePage() {
                           onClick={() => testEndpoint(svc.name)}
                           className="rounded-xl border border-[#D5DBE6] bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
                         >
-                          {busyKey === `test-${svc.name}` ? "Menguji..." : "Tes Koneksi"}
+                          {busyKey === `test-${svc.name}` ? "Testing..." : "Test"}
                         </button>
                       </div>
                     </div>
@@ -1704,7 +1917,7 @@ export default function FinanceAccountingSuitePage() {
                   onClick={saveEndpoints}
                   className="rounded-xl bg-[#E11D2E] px-5 py-2.5 text-xs font-bold text-white shadow-sm shadow-rose-600/20 transition hover:bg-[#BE123C] disabled:opacity-50 cursor-pointer"
                 >
-                  {busyKey === "save-endpoints" ? "Menyimpan..." : "Simpan Semua URL"}
+                  {busyKey === "save-endpoints" ? "Menyimpan..." : "Simpan URL"}
                 </button>
               </div>
             </div>

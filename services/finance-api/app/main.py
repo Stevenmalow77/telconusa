@@ -650,11 +650,27 @@ def finance_dashboard_summary(
     user: dict = Depends(require_roles(*FINANCE_ROLES)),
     db: Session = Depends(get_db),
 ):
-    invoices = db.query(Invoice).order_by(Invoice.created_at.desc()).limit(25).all()
-    bills = db.query(VendorBill).order_by(VendorBill.created_at.desc()).limit(20).all()
-    entries = db.query(JournalEntry).order_by(JournalEntry.created_at.desc()).limit(25).all()
+    all_invoices = (
+        db.query(Invoice)
+        .order_by(Invoice.billing_period.desc(), Invoice.created_at.desc(), Invoice.invoice_no.desc())
+        .all()
+    )
+    all_bills = (
+        db.query(VendorBill)
+        .order_by(VendorBill.created_at.desc(), VendorBill.bill_no.desc())
+        .all()
+    )
+    all_entries_meta = db.query(JournalEntry.id, JournalEntry.period_code).all()
+    entries = (
+        db.query(JournalEntry)
+        .order_by(JournalEntry.entry_date.desc(), JournalEntry.created_at.desc(), JournalEntry.journal_no.desc())
+        .limit(200)
+        .all()
+    )
     lines = db.query(JournalLine).all()
-    accounts_map = {a.code: a.name for a in db.query(Account).all()}
+    accounts_all = db.query(Account).all()
+    accounts_map = {a.code: a.name for a in accounts_all}
+    account_types = {a.code: a.account_type for a in accounts_all}
     lines_by_je: dict[str, list[dict]] = {}
     for ln in lines:
         lines_by_je.setdefault(ln.journal_entry_id, []).append({
@@ -666,22 +682,102 @@ def finance_dashboard_summary(
 
     budgets = db.query(Budget).all()
     periods = db.query(FiscalPeriod).order_by(FiscalPeriod.period_code.desc()).all()
+    period_status_map = {p.period_code: p.status for p in periods}
     tb = _compute_trial_balance(db)
+
+    # Aggregasi multi-bulan dari seluruh jurnal & invoice
+    monthly_acc: dict[str, dict[str, int]] = {}
+    for pcode in period_status_map:
+        monthly_acc[pcode] = {
+            "revenue_idr": 0,
+            "expense_idr": 0,
+            "invoice_count": 0,
+            "invoiced_idr": 0,
+            "journal_count": 0,
+        }
+    for je_id, pcode in all_entries_meta:
+        bucket = monthly_acc.setdefault(
+            pcode,
+            {"revenue_idr": 0, "expense_idr": 0, "invoice_count": 0, "invoiced_idr": 0, "journal_count": 0},
+        )
+        bucket["journal_count"] += 1
+        for ln in lines_by_je.get(je_id, []):
+            atype = account_types.get(ln["account_code"])
+            if atype == "REVENUE":
+                bucket["revenue_idr"] += ln["credit"] - ln["debit"]
+            elif atype in ("EXPENSE", "COGS"):
+                bucket["expense_idr"] += ln["debit"] - ln["credit"]
+    for inv in all_invoices:
+        if inv.status == "VOID":
+            continue
+        pcode = inv.billing_period or ""
+        if not pcode:
+            continue
+        bucket = monthly_acc.setdefault(
+            pcode,
+            {"revenue_idr": 0, "expense_idr": 0, "invoice_count": 0, "invoiced_idr": 0, "journal_count": 0},
+        )
+        bucket["invoice_count"] += 1
+        bucket["invoiced_idr"] += int(inv.total)
+
+    monthly_summary = [
+        {
+            "period_code": pcode,
+            "status": period_status_map.get(pcode, "OPEN"),
+            "revenue_idr": m["revenue_idr"],
+            "expense_idr": m["expense_idr"],
+            "net_profit_idr": m["revenue_idr"] - m["expense_idr"],
+            "invoice_count": m["invoice_count"],
+            "invoiced_idr": m["invoiced_idr"],
+            "journal_count": m["journal_count"],
+        }
+        for pcode, m in sorted(monthly_acc.items())
+    ]
 
     total_revenue = sum(a["credit"] - a["debit"] for a in tb["accounts"] if a["account_type"] == "REVENUE")
     total_expense = sum(a["debit"] - a["credit"] for a in tb["accounts"] if a["account_type"] in ("EXPENSE", "COGS"))
     total_cash = sum(a["debit"] - a["credit"] for a in tb["accounts"] if a["account_code"] == "1100")
-    total_ar = sum(int(i.total) - int(i.paid_amount) for i in invoices if i.status != "VOID")
-    total_ap = sum(int(b.total) for b in bills if b.status != "PAID")
+    total_ar = sum(
+        max(0, int(i.total) - int(i.paid_amount))
+        for i in all_invoices
+        if i.status in ("ISSUED", "PARTIALLY_PAID", "OVERDUE")
+    )
+    total_ap = sum(int(b.total) for b in all_bills if b.status != "PAID")
 
-    unpaid_total = sum(int(i.total) - int(i.paid_amount) for i in invoices if i.status in ("ISSUED", "PARTIALLY_PAID"))
-    overdue_total = sum(int(i.total) - int(i.paid_amount) for i in invoices if i.status == "OVERDUE")
+    ref_date = date.today()
+    bucket_totals = [0, 0, 0, 0, 0]
+    for inv in all_invoices:
+        if inv.status not in ("ISSUED", "PARTIALLY_PAID", "OVERDUE"):
+            continue
+        rem = max(0, int(inv.total) - int(inv.paid_amount))
+        if rem <= 0:
+            continue
+        diff = 0
+        if inv.billing_period and "-" in inv.billing_period:
+            try:
+                yr_s, mo_s = inv.billing_period.split("-", 1)
+                diff = (ref_date.year - int(yr_s)) * 12 + (ref_date.month - int(mo_s))
+            except ValueError:
+                diff = 0
+        if inv.status == "OVERDUE" and diff < 1:
+            diff = 1
+        if diff <= 0:
+            bucket_totals[0] += rem
+        elif diff == 1:
+            bucket_totals[1] += rem
+        elif diff == 2:
+            bucket_totals[2] += rem
+        elif diff == 3:
+            bucket_totals[3] += rem
+        else:
+            bucket_totals[4] += rem
+
     aging_buckets = [
-        {"bucket": "Belum Jatuh Tempo (1%)", "amount": unpaid_total, "allowance_rate": 1},
-        {"bucket": "1-30 Hari (5%)", "amount": overdue_total, "allowance_rate": 5},
-        {"bucket": "31-60 Hari (20%)", "amount": 0, "allowance_rate": 20},
-        {"bucket": "61-90 Hari (50%)", "amount": 0, "allowance_rate": 50},
-        {"bucket": "> 90 Hari (100%)", "amount": 0, "allowance_rate": 100},
+        {"bucket": "Belum Jatuh Tempo (1%)", "amount": bucket_totals[0], "allowance_rate": 1},
+        {"bucket": "1-30 Hari (5%)", "amount": bucket_totals[1], "allowance_rate": 5},
+        {"bucket": "31-60 Hari (20%)", "amount": bucket_totals[2], "allowance_rate": 20},
+        {"bucket": "61-90 Hari (50%)", "amount": bucket_totals[3], "allowance_rate": 50},
+        {"bucket": "> 90 Hari (100%)", "amount": bucket_totals[4], "allowance_rate": 100},
     ]
 
     return {
@@ -692,9 +788,10 @@ def finance_dashboard_summary(
             "net_profit_idr": total_revenue - total_expense,
             "outstanding_ar_idr": total_ar,
             "outstanding_ap_idr": total_ap,
-            "total_journals": db.query(JournalEntry).count(),
+            "total_journals": len(all_entries_meta),
             "trial_balance_balanced": tb["is_balanced"],
         },
+        "monthly_summary": monthly_summary,
         "invoices": [
             {
                 "invoice_no": i.invoice_no,
@@ -711,7 +808,7 @@ def finance_dashboard_summary(
                 "referral_code": i.referral_code,
                 "status": i.status,
             }
-            for i in invoices
+            for i in all_invoices[:100]
         ],
         "aging_buckets": aging_buckets,
         "vendor_bills": [
@@ -725,7 +822,7 @@ def finance_dashboard_summary(
                 "match_status": b.match_status,
                 "status": b.status,
             }
-            for b in bills
+            for b in all_bills[:100]
         ],
         "journals": [
             {

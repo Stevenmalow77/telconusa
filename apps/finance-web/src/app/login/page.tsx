@@ -4,6 +4,14 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { FINANCE_ROLES, HRM_API, saveAuth } from "@/lib/auth";
 
+const ROLE_LABELS: Record<string, string> = {
+  FINANCE_MANAGER: "Manajer Keuangan",
+  AP_STAFF: "Staf AP",
+  AR_STAFF: "Staf AR",
+  ACCOUNTANT: "Akuntan",
+  DIRECTOR: "Direktur Utama",
+};
+
 const DEMO_ACCOUNTS = [
   { name: "Maya", role: "Manajer Keuangan", email: "maya@telkonusa.test", badge: "FINANCE_MANAGER" },
   { name: "Fajar", role: "Staf AP", email: "fajar@telkonusa.test", badge: "AP_STAFF" },
@@ -32,13 +40,13 @@ export default function FinanceLoginPage() {
       if (!res.ok) throw new Error(data.error?.message || data.detail || "Email atau password salah");
       if (!FINANCE_ROLES.includes(data.user.role)) {
         throw new Error(
-          `Akun Anda (${data.user.role}) tidak memiliki izin ke Finance Accounting Suite. Gunakan Portal Karyawan atau dashboard divisi Anda.`
+          `Akun Anda (${ROLE_LABELS[data.user.role] || data.user.role}) tidak punya akses ke halaman Keuangan. Gunakan Portal Karyawan atau halaman divisi Anda.`
         );
       }
       saveAuth(data.access_token, data.user);
       router.push("/");
     } catch (err: any) {
-      setError(err.message || "Gagal login ke HRM Identity");
+      setError(err.message || "Tidak bisa terhubung ke server login HRM.");
     } finally {
       setLoading(false);
     }
@@ -53,28 +61,28 @@ export default function FinanceLoginPage() {
             <img src="/brand/logos/telconusa-orbit-dark.svg" alt="TelcoNusa" className="h-8 w-auto" />
             <div className="mt-8 inline-flex items-center gap-2 rounded-full bg-white/10 px-3 py-1 text-[11px] font-semibold text-rose-300">
               <span className="h-1.5 w-1.5 rounded-full bg-[#E11D2E]" />
-              Finance &amp; Accounting Suite
+              TelcoNusa Finance
             </div>
             <h1 className="mt-4 font-display text-2xl font-extrabold leading-tight tracking-tight">
-              Kendali Treasury, Buku Besar &amp; Persetujuan Anggaran.
+              Dashboard Keuangan, Buku Besar &amp; Approval Anggaran.
             </h1>
             <p className="mt-3 text-xs leading-relaxed text-slate-400">
-              Terintegrasi real-time dengan CRM, SCM, dan HRM melalui jurnal akrual otomatis, three-way match, serta neraca saldo seimbang.
+              Terhubung langsung dengan CRM, SCM, dan HRM dengan jurnal otomatis dan Trial Balance seimbang.
             </p>
           </div>
 
           <div className="mt-8 space-y-2.5 border-t border-white/10 pt-5 text-xs text-slate-300">
             <div className="flex items-center gap-2.5">
               <span className="grid h-6 w-6 place-items-center rounded-lg bg-emerald-500/15 text-emerald-400 font-bold">✓</span>
-              <span>Otomasi Jurnal AR, AP, Komisi &amp; Payroll</span>
+              <span>Jurnal otomatis untuk AR, AP, Komisi &amp; Payroll</span>
             </div>
             <div className="flex items-center gap-2.5">
               <span className="grid h-6 w-6 place-items-center rounded-lg bg-sky-500/15 text-sky-400 font-bold">✓</span>
-              <span>Persetujuan PO SCM &amp; Payroll HRM</span>
+              <span>Approval PO dari SCM &amp; Payroll dari HRM</span>
             </div>
             <div className="flex items-center gap-2.5">
               <span className="grid h-6 w-6 place-items-center rounded-lg bg-rose-500/15 text-rose-400 font-bold">✓</span>
-              <span>Autentikasi Terpusat (HRM SSO)</span>
+              <span>Login terpusat dengan akun HRM (SSO)</span>
             </div>
           </div>
         </div>
@@ -82,15 +90,15 @@ export default function FinanceLoginPage() {
         {/* Right Login Form */}
         <div className="flex flex-col justify-center p-8 sm:p-10 md:col-span-7">
           <div className="mb-6">
-            <h2 className="font-display text-xl font-extrabold text-slate-900">Masuk ke Finance Suite</h2>
+            <h2 className="font-display text-xl font-extrabold text-slate-900">Login Finance</h2>
             <p className="mt-1 text-xs text-slate-500">
-              Gunakan akun karyawan divisi Keuangan atau Direksi PT TelkoNusa Digital.
+              Masuk menggunakan akun divisi Keuangan atau Direksi.
             </p>
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
-              <label className="mb-1.5 block text-xs font-semibold text-slate-700">Email Korporat</label>
+              <label className="mb-1.5 block text-xs font-semibold text-slate-700">Email</label>
               <input
                 required
                 type="email"
@@ -109,7 +117,7 @@ export default function FinanceLoginPage() {
                   onClick={() => setShowPw((s) => !s)}
                   className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
                 >
-                  {showPw ? "Sembunyikan" : "Tampilkan"}
+                  {showPw ? "Hide" : "Show"}
                 </button>
               </div>
               <input
@@ -117,7 +125,7 @@ export default function FinanceLoginPage() {
                 type={showPw ? "text" : "password"}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Masukkan password HRM"
+                placeholder="Masukkan password"
                 className="w-full rounded-xl border border-[#D5DBE6] bg-[#F7F8FB] px-3.5 py-2.5 text-sm text-slate-900 outline-none transition focus:border-[#E11D2E] focus:bg-white focus:ring-3 focus:ring-rose-100"
               />
             </div>
@@ -133,13 +141,13 @@ export default function FinanceLoginPage() {
               type="submit"
               className="w-full rounded-xl bg-[#E11D2E] py-3 font-display text-sm font-bold text-white shadow-sm shadow-rose-600/20 transition hover:bg-[#BE123C] disabled:opacity-50 cursor-pointer"
             >
-              {loading ? "Memverifikasi HRM SSO..." : "Masuk Sistem Keuangan"}
+              {loading ? "Memverifikasi..." : "Login"}
             </button>
           </form>
 
           <div className="mt-6 border-t border-[#E6E9F0] pt-5">
             <div className="mb-2.5 text-[11px] font-semibold text-slate-400">
-              Pilih cepat akun demo (password: HRM_DEMO_PASSWORD)
+              Akun demo — klik untuk isi email
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               {DEMO_ACCOUNTS.map((acc) => {
